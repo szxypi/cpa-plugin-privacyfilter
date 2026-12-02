@@ -54,6 +54,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 )
 
@@ -167,6 +168,11 @@ func PrivacyFilterPluginCall(method *C.char, request *C.uint8_t, requestLen C.si
 	var requestBytes []byte
 	if request != nil && requestLen > 0 {
 		if requestLen > maxCGoBytesLen {
+			log.Errorf("privacyfilter: request payload too large (%d bytes) for method=%s", requestLen, methodName)
+			if methodName == pluginabi.MethodRequestInterceptBefore {
+				writeABIResponse(response, mustABIEnvelope(terminateRequest()))
+				return 0
+			}
 			writeABIResponse(response, abiErrorEnvelope("request_too_large", "request payload is too large"))
 			return 0
 		}
@@ -186,7 +192,8 @@ func writeABIResponseGuarded(response *C.cliproxy_buffer, raw []byte) {
 // callPrivacyFilterABISafe dispatches one ABI method and converts every
 // failure into an envelope. It is the last line of defence, so it must not
 // panic itself: the recover converts a panic into the shape the host expects
-// for that method.
+// for that method. Request-before errors fail closed with Terminate because the
+// host ignores Go errors from request hooks and forwards the original body.
 func callPrivacyFilterABISafe(method string, request []byte) (raw []byte) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -197,6 +204,10 @@ func callPrivacyFilterABISafe(method string, request []byte) (raw []byte) {
 	testPanic(stageABI)
 	raw, errHandle := handlePrivacyFilterABIMethod(context.Background(), method, request)
 	if errHandle != nil {
+		if method == pluginabi.MethodRequestInterceptBefore {
+			log.Errorf("privacyfilter: failing closed on %s error: %v", method, errHandle)
+			return mustABIEnvelope(terminateRequest())
+		}
 		return abiErrorEnvelope("plugin_error", errHandle.Error())
 	}
 	return raw
@@ -249,8 +260,10 @@ func PrivacyFilterPluginShutdown() {
 
 func handlePrivacyFilterABIMethod(ctx context.Context, method string, request []byte) ([]byte, error) {
 	switch method {
-	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
-		return handlePrivacyFilterRegister(request)
+	case pluginabi.MethodPluginRegister:
+		return handlePrivacyFilterRegister(request, false)
+	case pluginabi.MethodPluginReconfigure:
+		return handlePrivacyFilterRegister(request, true)
 	}
 
 	p, done, errPlugin := beginPrivacyFilterPluginCall()
@@ -305,7 +318,17 @@ func handlePrivacyFilterABIMethod(ctx context.Context, method string, request []
 	}
 }
 
-func handlePrivacyFilterRegister(request []byte) ([]byte, error) {
+func handlePrivacyFilterRegister(request []byte, reconfigure bool) ([]byte, error) {
+	if reconfigure {
+		privacyFilterABIState.RLock()
+		if privacyFilterABIState.shuttingDown {
+			privacyFilterABIState.RUnlock()
+			return nil, fmt.Errorf("privacyfilter plugin is shutting down")
+		}
+		privacyFilterABIState.inFlight.Add(1)
+		privacyFilterABIState.RUnlock()
+		defer privacyFilterABIState.inFlight.Done()
+	}
 	var req abiLifecycleRequest
 	if errDecode := json.Unmarshal(request, &req); errDecode != nil {
 		return nil, errDecode
@@ -319,8 +342,14 @@ func handlePrivacyFilterRegister(request []byte) ([]byte, error) {
 		return nil, fmt.Errorf("privacyfilter plugin registration returned invalid interceptor")
 	}
 	privacyFilterABIState.Lock()
+	if reconfigure && privacyFilterABIState.shuttingDown {
+		privacyFilterABIState.Unlock()
+		return nil, fmt.Errorf("privacyfilter plugin is shutting down")
+	}
 	privacyFilterABIState.plugin = p
-	privacyFilterABIState.shuttingDown = false
+	if !reconfigure {
+		privacyFilterABIState.shuttingDown = false
+	}
 	privacyFilterABIState.Unlock()
 	return abiOKEnvelope(abiRegistration{
 		SchemaVersion: pluginabi.SchemaVersion,
@@ -335,8 +364,8 @@ func handlePrivacyFilterRegister(request []byte) ([]byte, error) {
 }
 
 func beginPrivacyFilterPluginCall() (*privacyFilterPlugin, func(), error) {
-	privacyFilterABIState.Lock()
-	defer privacyFilterABIState.Unlock()
+	privacyFilterABIState.RLock()
+	defer privacyFilterABIState.RUnlock()
 	if privacyFilterABIState.shuttingDown {
 		return nil, nil, fmt.Errorf("privacyfilter plugin is shutting down")
 	}

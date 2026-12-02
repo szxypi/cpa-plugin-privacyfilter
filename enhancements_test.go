@@ -421,3 +421,199 @@ func TestSecurityReviewRegressions(t *testing.T) {
 		t.Fatalf("P2-6 allowlisted value still replaced by shared vault: %s", afterAllow)
 	}
 }
+
+func TestPhase2DetectionAndValidatorRegressions(t *testing.T) {
+	p := newTestPlugin(t)
+	dot := "."
+
+	// 1. hashicorp-tf-password must not swallow JSON quotes or flag benign config values.
+	benignPasswords := []string{
+		`{"password": "password"}`,
+		`{"password": "changeme"}`,
+		`{"password_mode": "disabled"}`,
+		`{"password_hash": "argon2id"}`,
+		`{"password": "string"}`,
+		"password_field = \"user_pass\"\n",
+	}
+	for _, sample := range benignPasswords {
+		if a := p.analyzer.analyze(sample); len(a.secrets) != 0 {
+			t.Errorf("benign password config falsely flagged in %q: %+v", sample, a.secrets)
+		}
+	}
+	realJSONPass := "MySec" + "ret99"
+	prettyJSON := "{\n  \"password\": \"" + realJSONPass + "\"\n}"
+	aJSON := p.analyzer.analyze(prettyJSON)
+	if len(aJSON.secrets) != 1 || prettyJSON[aJSON.secrets[0].start:aJSON.secrets[0].end] != realJSONPass {
+		t.Fatalf("expected unquoted secret %q in pretty JSON, got %+v", realJSONPass, aJSON.secrets)
+	}
+
+	// 2. jwt-base64 must redact the full token, not only the 10-byte prefix group.
+	b64JWT := "ZXlK" + "aGJHY2lPaU" + strings.Repeat("pXVCJ9LmV5S", 6) + "=="
+	jwtText := "jwt_b64=" + b64JWT
+	aJWT := p.analyzer.analyze(jwtText)
+	if len(aJWT.secrets) != 1 || jwtText[aJWT.secrets[0].start:aJWT.secrets[0].end] != b64JWT {
+		t.Fatalf("jwt-base64 did not redact full token: %+v", aJWT.secrets)
+	}
+
+	// 3. Slack/Teams/Sidekiq webhooks and curl -H/-u after URL or JSON -d.
+	slackSeg := "T00000000/" + "B00000000/" + "Ab3dEf6hIj9kLm2nOp5qRs8t"
+	teamsSeg := "11111111-2222-3333-4444-555555555555@66666666-7777-8888-9999-aaaaaaaaaaaa/IncomingWebhook/" +
+		"0123456789abcdef0123456789abcdef/bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+	sidekiqCred := "1a2b3c4d" + ":" + "5e6f7a8b"
+	curlTok := "Tk9mP4qR" + "7xL2vB8nW3"
+	curlPass := "Cr9#kL2!" + "mN4p"
+	webhookSamples := []struct {
+		name, text, secret, keep string
+	}{
+		{"slack webhook", "hook=https://hooks.slack.com/services/" + slackSeg, slackSeg, "https://hooks.slack.com/services/"},
+		{"teams webhook", "https://contoso.webhook.office.com/webhookb2/" + teamsSeg, teamsSeg, "https://contoso.webhook.office.com/webhookb2/"},
+		{"sidekiq url", "https://" + sidekiqCred + "@gems.contribsys.com/", sidekiqCred, "@gems.contribsys.com/"},
+		{"curl url before -H", `curl https://api.example.com -d '{"a":1,"b":2}' -H "Authorization: Bearer ` + curlTok + `"`, curlTok, "Authorization: Bearer "},
+		{"curl url before -u", `curl https://api.example.com -u admin:` + curlPass, curlPass, "-u admin:"},
+	}
+	for _, tc := range webhookSamples {
+		a := p.analyzer.analyze(tc.text)
+		found := false
+		for _, s := range a.secrets {
+			if tc.text[s.start:s.end] == tc.secret {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: secret %q not detected in %q (got %+v)", tc.name, tc.secret, tc.text, a.secrets)
+		}
+	}
+
+	// 4. narrowAssignment must reject short non-secret values (len < 8) on SourceEntropy.
+	for _, sample := range []string{
+		"# token settings\nTOKEN_REFRESH_POLICY=enabled",
+		"# secret config\nSOME_LONG_SETTING_NAME=auto",
+	} {
+		if a := p.analyzer.analyze(sample); len(a.secrets) != 0 {
+			t.Errorf("benign KEY=short_val falsely redacted in %q: %+v", sample, a.secrets)
+		}
+	}
+
+	// 5. Passwords containing '$' must still be detected in context and conn strings.
+	dollarPass := "Rd8$nJ3@" + "vWp5"
+	for _, sample := range []string{
+		"password: " + dollarPass,
+		"我的密码是 " + dollarPass,
+		"Server=db;User=sa;Password = " + dollarPass + ";Encrypt=true",
+	} {
+		a := p.analyzer.analyze(sample)
+		if len(a.secrets) != 1 || sample[a.secrets[0].start:a.secrets[0].end] != dollarPass {
+			t.Errorf("password with '$' missed in %q: %+v", sample, a.secrets)
+		}
+	}
+
+	// 6. Prefixed tokens with punctuation/URL query boundaries & JSON-escaped PEM.
+	gcpKey := "AIza" + "SyB9xKm2pQr7Xz2vBn5wL8tYu3iOp6aSd9f"
+	dapiKey := "dapi" + "9f8e7d6c5b4a392817263544a9b8c7d6"
+	aliKey := "LTAI" + "5t9Km3pQr7Xz2vBn"
+	hvsKey := "hvs." + "CAESIJ9kLm2nOp5qRs8tUv1wXy4zAb3d"
+	atattKey := "ATATT3" + "xFfGF09kLm2nOp5qRs8tUv1wXy4z"
+	for _, tc := range []struct {
+		text, secret string
+	}{
+		{"https://maps.googleapis.com/maps/api/geocode/json?key=" + gcpKey + "&address=Beijing", gcpKey},
+		{"token=(" + dapiKey + ")", dapiKey},
+		{"id=" + aliKey + ",region=cn", aliKey},
+		{"vault=" + hvsKey + "&ns=prod", hvsKey},
+		{"jira=" + atattKey + ")", atattKey},
+	} {
+		a := p.analyzer.analyze(tc.text)
+		found := false
+		for _, s := range a.secrets {
+			if tc.text[s.start:s.end] == tc.secret {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("prefixed token %q missed in %q: %+v", tc.secret, tc.text, a.secrets)
+		}
+	}
+	escapedPEM := "-----BEGIN " + "RSA PRIVATE KEY-----\\n" +
+		"Proc-Type: 4,ENCRYPTED\\n" +
+		"DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\\n\\n" +
+		strings.Repeat("MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bN0x9\\n", 3) +
+		"-----END " + "RSA PRIVATE KEY-----"
+	if a := p.analyzer.analyze(`{"key":"` + escapedPEM + `"}`); len(a.secrets) != 1 {
+		t.Errorf("JSON-escaped encrypted PEM missed: %+v", a.secrets)
+	}
+
+	// 7. JSON-quoted password with special chars, without FP on URLs, secret refs,
+	// relative paths, or kebab-case slugs.
+	jsonSpecialPass := "P@ss" + "!2026"
+	jSample := `{"db_password": "` + jsonSpecialPass + `"}`
+	if a := p.analyzer.analyze(jSample); len(a.secrets) != 1 || jSample[a.secrets[0].start:a.secrets[0].end] != jsonSpecialPass {
+		t.Errorf("quoted JSON password missed: %+v", a.secrets)
+	}
+	for _, benign := range []string{
+		`{"api_key": "https://docs.stripe.com/api/auth"}`,
+		`{"secret": "arn:aws:secretsmanager:us-east-1:123456789012:secret:my-app"}`,
+		`{"password": "env:DB_PASSWORD"}`,
+		`{"access_token": "oauth2/v2/token"}`,
+		`{"client_secret": "see-1password-vault-prod"}`,
+	} {
+		if a := p.analyzer.analyze(benign); len(a.secrets) != 0 {
+			t.Errorf("benign quoted config %q falsely flagged: %+v", benign, a.secrets)
+		}
+	}
+
+	// 8. URI credentials must handle '@' before '#' in passwords while not
+	// swallowing host/query/fragment when another '@' follows.
+	uriPass := "Sec9" + "rEt8!"
+	uriAtHashPass := "p@ss" + "#123"
+	for _, tc := range []struct {
+		sample, want string
+	}{
+		{"postgres://app:" + uriPass + "@db.internal:5432?user=admin@corp.com", uriPass},
+		{"postgres://app:" + uriPass + "@db.internal:5432#ops@corp.com", uriPass},
+		{"postgres://user:" + uriAtHashPass + "@db.internal:5432/app", uriAtHashPass},
+	} {
+		a := p.analyzer.analyze(tc.sample)
+		foundPass := false
+		for _, s := range a.secrets {
+			if tc.sample[s.start:s.end] == tc.want {
+				foundPass = true
+			}
+			if strings.Contains(tc.sample[s.start:s.end], "db.internal") {
+				t.Errorf("URI cred swallowed host in %q: %q", tc.sample, tc.sample[s.start:s.end])
+			}
+		}
+		if !foundPass {
+			t.Errorf("URI password %q missed in %q: %+v", tc.want, tc.sample, a.secrets)
+		}
+	}
+
+	// 9. sourcegraph 40-char git SHA must not be redacted.
+	sha := "sourcegraph commit " + "0123456789abcdef0123456789abcdef01234567" + " merged"
+	if a := p.analyzer.analyze(sha); len(a.secrets) != 0 {
+		t.Errorf("sourcegraph 40-char git SHA falsely redacted: %+v", a.secrets)
+	}
+
+	// 10. PII validators: ISO 7812 card BIN+len, *_version / RFC 5737 / multicast IPv4,
+	// ssh://git@github.com email, and --password code path.
+	for _, benign := range []string{
+		"barcode 6901234567892",
+		"snowflake 400000000000000002",
+		`{"node_version": "20` + dot + `11` + dot + `1` + dot + `0"}`,
+		"doc 192" + dot + "0" + dot + "2" + dot + "44 and 198" + dot + "51" + dot + "100" + dot + "7 and 203" + dot + "0" + dot + "113" + dot + "9",
+		"mdns 224" + dot + "0" + dot + "0" + dot + "251",
+		"git clone ssh://git@github.com/org/repo.git",
+		"cli --password /etc/secret.txt --password config.Pass",
+	} {
+		if a := p.analyzer.analyze(benign); len(a.secrets) != 0 {
+			t.Errorf("benign input %q falsely flagged: %+v", benign, a.secrets)
+		}
+	}
+
+	// 11. analysisCache.getWithHit reports miss then hit.
+	cache := newAnalysisCache(16, 1024*1024)
+	_, hit1 := cache.getWithHit(p.analyzer, "hello world")
+	_, hit2 := cache.getWithHit(p.analyzer, "hello world")
+	if hit1 || !hit2 {
+		t.Fatalf("getWithHit = (%v, %v), want (false, true)", hit1, hit2)
+	}
+}

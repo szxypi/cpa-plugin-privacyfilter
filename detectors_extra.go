@@ -11,8 +11,10 @@ import (
 
 // Extra detectors covering Microsoft Security Utilities identifiable keys
 // (CASK, Entra ID, Azure services, NuGet, SAS, connection strings), modern AI
-// gateway keys, URI userinfo credentials, database/cache CLI flags, full PEM
-// private key blocks, and allocated IPv6 host addresses.
+// gateway keys, webhook URLs, prefixed cloud tokens with punctuation-safe
+// boundaries, URI authority credentials, curl/database/cache CLI flags,
+// quoted JSON/YAML secret fields, full PEM private key blocks, and allocated
+// IPv6 host addresses.
 //
 // A single Aho-Corasick pass over the text gates every regex below, so clean
 // fields pay no regex execution cost.
@@ -44,14 +46,31 @@ const (
 	kwSK
 	kwXAI
 	kwGSK
+	kwAIza
+	kwDapi
+	kwLTAI
+	kwHVS
+	kwATATT3
+	kwSlackWebhook
+	kwTeamsWebhook
+	kwSidekiq
+	kwCurl
 	kwSchemeSep
 	kwMySQL
 	kwMariaDB
 	kwLongPass
 	kwRedisCLI
-	kwPasswordEq
-	kwPwdEq
+	kwPassword
+	kwPasswd
+	kwPwd
+	kwSecret
+	kwAPIKey
+	kwAPIKeyDash
+	kwAPIKeyFlat
+	kwToken
 	kwPrivateKey
+	kwPrivateKeyUnder
+	kwPrivateKeyDash
 	kwTotal
 )
 
@@ -82,14 +101,31 @@ var extraKeywords = [kwTotal]string{
 	kwSK:              "sk-",
 	kwXAI:             "xai-",
 	kwGSK:             "gsk_",
+	kwAIza:            "aiza",
+	kwDapi:            "dapi",
+	kwLTAI:            "ltai",
+	kwHVS:             "hvs.",
+	kwATATT3:          "atatt3",
+	kwSlackWebhook:    "hooks.slack.com/",
+	kwTeamsWebhook:    ".webhook.office.com/webhookb2/",
+	kwSidekiq:         "contribsys.com",
+	kwCurl:            "curl",
 	kwSchemeSep:       "://",
 	kwMySQL:           "mysql",
 	kwMariaDB:         "mariadb",
 	kwLongPass:        "--pass",
 	kwRedisCLI:        "redis-cli",
-	kwPasswordEq:      "password=",
-	kwPwdEq:           "pwd=",
+	kwPassword:        "password",
+	kwPasswd:          "passwd",
+	kwPwd:             "pwd",
+	kwSecret:          "secret",
+	kwAPIKey:          "api_key",
+	kwAPIKeyDash:      "api-key",
+	kwAPIKeyFlat:      "apikey",
+	kwToken:           "token",
 	kwPrivateKey:      "private key",
+	kwPrivateKeyUnder: "private_key",
+	kwPrivateKeyDash:  "private-key",
 }
 
 var (
@@ -118,14 +154,33 @@ var (
 	reAIXAIKey  = regexp.MustCompile(`\b(xai-[A-Za-z0-9_\-]{32,128})\b`)
 	reAIGroqKey = regexp.MustCompile(`\b(gsk_[A-Za-z0-9]{32,128})\b`)
 
-	// URI userinfo credentials (SEC101/127) and database/cache CLI passwords.
-	// The username part may be empty (e.g. "redis://:password@host:6379/0").
-	reURICreds  = regexp.MustCompile(`\b[A-Za-z][A-Za-z0-9+.\-]{1,31}://[^/\s?#:@'"<>()\[\],;=]*:([^/\s'"<>,;]{3,128})@`)
-	rePortQuery = regexp.MustCompile(`^[0-9]{1,5}[?#]`)
-	reMySQLCLI = regexp.MustCompile(`\b(?:mysql(?:dump|admin|check|import|show)?|mariadb(?:-dump|-admin)?)\b[^\n;|&]*?\s-p(?:'([^'\n]{4,128})'|"([^"\n]{4,128})"|([^\s'"\\;|&)` + "`" + `]{4,128}))`)
-	reLongPass = regexp.MustCompile(`(?:^|\s)--pass(?:word)?(?:=|\s+)(?:'([^'\n]{4,128})'|"([^"\n]{4,128})"|([^\s'"\\;|&` + "`" + `\-][^\s'"\\;|&)` + "`" + `]{3,127}))`)
-	reRedisCLI = regexp.MustCompile(`\bredis-cli\b[^\n;|&]*?\s-a\s+(?:'([^'\n]{4,128})'|"([^"\n]{4,128})"|([^\s'"\\;|&` + "`" + `\-][^\s'"\\;|&)` + "`" + `]{3,127}))`)
-	reConnPass = regexp.MustCompile(`(?i)(?:^|[;&?])(?:password|pwd)\s*=\s*(?:'([^'\n]{4,128})'|"([^"\n]{4,128})"|([^;&\s'")` + "`" + `]{4,128}))`)
+	// High-value prefixed cloud/platform tokens with charset boundaries so URL
+	// query params (?key=AIza...&foo=bar) and punctuation delimiters still match.
+	reGCPKey         = regexp.MustCompile(`AIza[A-Za-z0-9_\-]{35}`)
+	reDatabricksKey  = regexp.MustCompile(`dapi[0-9a-f]{32}(?:-\d)?`)
+	reAlibabaAK      = regexp.MustCompile(`LTAI[A-Za-z0-9]{12,24}`)
+	reVaultHVS       = regexp.MustCompile(`hvs\.[A-Za-z0-9_\-]{24,120}`)
+	reAtlassianATATT = regexp.MustCompile(`ATATT3[A-Za-z0-9_\-=]{20,256}`)
+
+	// Webhook and credentialed URL patterns narrowed to their secret segment.
+	reSlackWebhook = regexp.MustCompile(`https?://hooks\.slack\.com/(?:services|workflows|triggers)/([A-Za-z0-9+/]{24,64})`)
+	reTeamsWebhook = regexp.MustCompile(`https://[a-z0-9-]+\.webhook\.office\.com/webhookb2/([a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}@[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}/IncomingWebhook/[a-z0-9]{32}/[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12})`)
+	reSidekiqURL   = regexp.MustCompile(`(?i)\bhttps?://([a-f0-9]{8}:[a-f0-9]{8})@(?:gems|enterprise)\.contribsys\.com\b`)
+
+	// curl authentication headers and basic-auth user flags regardless of flag
+	// ordering relative to URLs or JSON -d payloads.
+	reCurlAuthHeader = regexp.MustCompile(`\bcurl\b(?:[^\n]*?(?:\r?\n[^\n]*?){0,5})[ \t\n\r](?:-H|--header)(?:=|[ \t]{1,5})(?:\\?["'])(?i)(?:Authorization:[ \t]{0,5}(?:(?:Basic|Bearer|(?:Api-)?Token)[ \t]+)?|(?:X-(?:[a-z0-9]+-)?)?(?:Api-?)?(?:Key|Token):[ \t]{0,5})([^\s'"\\]{8,256})(?:\\?["'])`)
+	reCurlAuthUser   = regexp.MustCompile(`\bcurl\b(?:[^\n]*?(?:\r?\n[^\n]*?){0,5})[ \t\n\r](?:-u|--user)(?:=|[ \t]{1,5})(?:"([^"\n]{3,256})"|'([^'\n]{3,256})'|\\"([^"\\\n]{3,256})\\"|([^\s'"\\;|&` + "`" + `]{3,256}))`)
+
+	// URI authority (SEC101/127), database/cache CLI passwords, and quoted
+	// JSON/YAML secret fields.
+	reURIAuthority    = regexp.MustCompile(`\b[A-Za-z][A-Za-z0-9+.\-]{1,31}://([^/\s?'"<>()\[\],;]+)`)
+	rePortQuery       = regexp.MustCompile(`^[0-9]{1,5}[?#]`)
+	reMySQLCLI        = regexp.MustCompile(`\b(?:mysql(?:dump|admin|check|import|show)?|mariadb(?:-dump|-admin)?)\b[^\n;|&]*?\s-p(?:'([^'\n]{4,128})'|"([^"\n]{4,128})"|\\"([^"\\\n]{4,128})\\"|([^\s'"\\;|&)` + "`" + `]{4,128}))`)
+	reLongPass        = regexp.MustCompile(`(?:^|\s)--pass(?:word)?(?:=|\s+)(?:'([^'\n]{4,128})'|"([^"\n]{4,128})"|\\"([^"\\\n]{4,128})\\"|([^\s'"\\;|&` + "`" + `\-][^\s'"\\;|&)` + "`" + `]{3,127}))`)
+	reRedisCLI        = regexp.MustCompile(`\bredis-cli\b[^\n;|&]*?\s-a\s+(?:'([^'\n]{4,128})'|"([^"\n]{4,128})"|\\"([^"\\\n]{4,128})\\"|([^\s'"\\;|&` + "`" + `\-][^\s'"\\;|&)` + "`" + `]{3,127}))`)
+	reConnPass        = regexp.MustCompile(`(?i)(?:^|[;&?])(?:password|pwd)\s*=\s*(?:'([^'\n]{4,128})'|"([^"\n]{4,128})"|([^;&\s'"\\)` + "`" + `]{4,128}))`)
+	reQuotedKeySecret = regexp.MustCompile(`(?i)["'](?:[a-z0-9_.-]{0,32}[_.-])?(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)["']\s*:\s*["']([^\s"'\n\\]{6,128})["']`)
 
 	skKnownSubprefixes = []string{
 		"proj-", "svcacct-", "admin-", "ant-api03-", "ant-admin01-", "ant-sid01-", "or-v1-", "live-",
@@ -135,6 +190,24 @@ var (
 		"changeme": true, "changeit": true, "example": true, "placeholder": true,
 		"your_password": true, "your-password": true, "xxxx": true, "****": true,
 		"true": true, "false": true, "null": true, "none": true,
+	}
+	gcpExampleKeys = map[string]bool{
+		"AIzaSyabcdefghijklmnopqrstuvwxyz1234567": true,
+		"AIzaSyAnLA7NfeLquW1tJFpx_eQCxoX-oo6YyIs": true,
+		"AIzaSyCkEhVjf3pduRDt6d1yKOMitrUEke8agEM": true,
+		"AIzaSyDMAScliyLx7F0NPDEJi1QmyCgHIAODrlU": true,
+		"AIzaSyD3asb-2pEZVqMkmL6M9N6nHZRR_znhrh0": true,
+		"AIzayDNSXIbFmlXbIE6mCzDLQAqITYefhixbX4A": true,
+		"AIzaSyAdOS2zB6NCsk1pCdZ4-P6GBdi_UUPwX7c": true,
+		"AIzaSyASWm6HmTMdYWpgMnjRBjxcQ9CKctWmLd4": true,
+		"AIzaSyANUvH9H9BsUccjsu2pCmEkOPjjaXeDQgY": true,
+		"AIzaSyA5_iVawFQ8ABuTZNUdcwERLJv_a_p4wtM": true,
+		"AIzaSyA4UrcGxgwQFTfaI3no3t7Lt1sjmdnP5sQ": true,
+		"AIzaSyDSb51JiIcB6OJpwwMicseKRhhrOq1cS7g": true,
+		"AIzaSyBF2RrAIm4a0mO64EShQfqfd2AFnzAvvuU": true,
+		"AIzaSyBcE-OOIbhjyR83gm4r2MFCu4MJmprNXsw": true,
+		"AIzaSyB8qGxt4ec15vitgn44duC5ucxaOi4FmqE": true,
+		"AIzaSyA8vmApnrHNFE0bApF4hoZ11srVL_n0nvY": true,
 	}
 )
 
@@ -160,12 +233,15 @@ func detectExtra(text string, skipTypes map[string]bool) []scan.Span {
 }
 
 func detectExtraKeys(text string, hit []bool, spans []scan.Span) []scan.Span {
-	addBounded := func(re *regexp.Regexp, leftCharset, rightCharset func(byte) bool) {
+	addBounded := func(re *regexp.Regexp, leftCharset, rightCharset func(byte) bool, check func(string) bool) {
 		for _, m := range re.FindAllStringIndex(text, -1) {
 			if m[0] > 0 && leftCharset(text[m[0]-1]) {
 				continue
 			}
 			if m[1] < len(text) && rightCharset(text[m[1]]) {
+				continue
+			}
+			if check != nil && !check(text[m[0]:m[1]]) {
 				continue
 			}
 			spans = append(spans, scan.Span{
@@ -192,25 +268,25 @@ func detectExtraKeys(text string, hit []bool, spans []scan.Span) []scan.Span {
 	}
 
 	if hit[kwCASK] {
-		addBounded(reMSCASK, isBase62Byte, isBase62Byte)
+		addBounded(reMSCASK, isBase62Byte, isBase62Byte, nil)
 	}
 	if hit[kwAAD7] || hit[kwAAD8] {
-		addBounded(reMSAAD, isAADLeftByte, isAADSecretByte)
+		addBounded(reMSAAD, isAADLeftByte, isAADSecretByte, nil)
 	}
 	if hit[kwAzFu] {
-		addBounded(reMSAzFu, isBase64URLByte, isBase64TokenByte)
+		addBounded(reMSAzFu, isBase64URLByte, isBase64TokenByte, nil)
 	}
 	if hit[kwAzSe] || hit[kwACR] {
-		addBounded(reMSAz52, isBase64BodyByte, isBase64TokenByte)
+		addBounded(reMSAz52, isBase64BodyByte, isBase64TokenByte, nil)
 	}
 	if hit[kwARm] || hit[kwAEh] || hit[kwASb] || hit[kwAIoT] || hit[kwAzCa] || hit[kwAZEG] {
-		addBounded(reMSAz44, isBase64BodyByte, isBase64TokenByte)
+		addBounded(reMSAz44, isBase64BodyByte, isBase64TokenByte, nil)
 	}
 	if hit[kwASt] || hit[kwACDb] || hit[kwABa] || hit[kwAMC] || hit[kwAPIM] {
-		addBounded(reMSAz88, isBase64BodyByte, isBase64TokenByte)
+		addBounded(reMSAz88, isBase64BodyByte, isBase64TokenByte, nil)
 	}
 	if hit[kwNuGet] {
-		addBounded(reMSNuGet, isBase62Byte, isBase62Byte)
+		addBounded(reMSNuGet, isBase62Byte, isBase62Byte, nil)
 	}
 	if hit[kwAccountKey] || hit[kwStorageKey] || hit[kwSharedAccessKey] {
 		addGroup(reMSConnKey, plausibleSecretValue)
@@ -227,20 +303,55 @@ func detectExtraKeys(text string, hit []bool, spans []scan.Span) []scan.Span {
 	if hit[kwGSK] {
 		addGroup(reAIGroqKey, plausiblePrefixedKey)
 	}
+	if hit[kwAIza] {
+		addBounded(reGCPKey, isBase64URLByte, isBase64URLByte, plausibleGCPKey)
+	}
+	if hit[kwDapi] {
+		addBounded(reDatabricksKey, isBase62Byte, isBase62Byte, plausibleDatabricksKey)
+	}
+	if hit[kwLTAI] {
+		addBounded(reAlibabaAK, isBase62Byte, isBase62Byte, plausibleAlibabaAK)
+	}
+	if hit[kwHVS] {
+		addBounded(reVaultHVS, isBase64URLByte, isBase64URLByte, plausibleSecretValue)
+	}
+	if hit[kwATATT3] {
+		addBounded(reAtlassianATATT, isBase64TokenByte, isBase64TokenByte, plausibleSecretValue)
+	}
+	if hit[kwSlackWebhook] {
+		addGroup(reSlackWebhook, plausibleSecretValue)
+	}
+	if hit[kwTeamsWebhook] {
+		addGroup(reTeamsWebhook, nil)
+	}
+	if hit[kwSidekiq] {
+		addGroup(reSidekiqURL, nil)
+	}
+	if hit[kwCurl] {
+		addGroup(reCurlAuthHeader, plausibleCurlHeaderToken)
+		spans = detectCurlAuthUsers(text, spans)
+	}
 	if hit[kwSchemeSep] && strings.IndexByte(text, '@') >= 0 {
-		addGroup(reURICreds, plausiblePasswordArg)
+		spans = detectURICreds(text, spans)
 	}
 	if hit[kwMySQL] || hit[kwMariaDB] {
 		addGroup(reMySQLCLI, plausiblePasswordArg)
 	}
 	if hit[kwLongPass] {
-		addGroup(reLongPass, plausiblePasswordArg)
+		addGroup(reLongPass, func(s string) bool { return plausiblePasswordArg(s) && !looksLikeCode(s) })
 	}
 	if hit[kwRedisCLI] {
 		addGroup(reRedisCLI, plausiblePasswordArg)
 	}
-	if hit[kwPasswordEq] || hit[kwPwdEq] {
+	if (hit[kwPassword] || hit[kwPwd]) && strings.IndexByte(text, '=') >= 0 {
 		addGroup(reConnPass, func(s string) bool { return plausiblePasswordArg(s) && !looksLikeCode(s) })
+	}
+	if (hit[kwPassword] || hit[kwPasswd] || hit[kwPwd] || hit[kwSecret] ||
+		hit[kwAPIKey] || hit[kwAPIKeyDash] || hit[kwAPIKeyFlat] || hit[kwToken] ||
+		hit[kwPrivateKeyUnder] || hit[kwPrivateKeyDash]) &&
+		strings.IndexByte(text, ':') >= 0 &&
+		(strings.IndexByte(text, '"') >= 0 || strings.IndexByte(text, '\'') >= 0) {
+		addGroup(reQuotedKeySecret, plausibleQuotedSecret)
 	}
 	if hit[kwPrivateKey] {
 		spans = detectPEMPrivateKeys(text, spans)
@@ -248,9 +359,101 @@ func detectExtraKeys(text string, hit []bool, spans []scan.Span) []scan.Span {
 	return spans
 }
 
+// detectURICreds extracts the password segment from URI authority userinfo
+// ("scheme://user:pass@host"). Bounding to the authority segment prevents a
+// later '@' in a query string from swallowing the host and query, while taking
+// the last '@' inside the authority keeps passwords containing '@' intact.
+func detectURICreds(text string, spans []scan.Span) []scan.Span {
+	for _, m := range reURIAuthority.FindAllStringSubmatchIndex(text, -1) {
+		if len(m) < 4 || m[2] < 0 || m[2] >= m[3] {
+			continue
+		}
+		authStart, authEnd := m[2], m[3]
+		auth := text[authStart:authEnd]
+		// Trim a URI fragment starting at '#' only when the text before '#'
+		// already ends with "@<host>" (e.g. "@db.internal:5432#ops@corp.com"),
+		// preserving passwords that contain both '@' and '#' such as "p@ss#123".
+		for off := 0; off < len(auth); {
+			rel := strings.IndexByte(auth[off:], '#')
+			if rel < 0 {
+				break
+			}
+			hash := off + rel
+			before := auth[:hash]
+			if prevAt := strings.LastIndexByte(before, '@'); prevAt >= 0 {
+				host := before[prevAt+1:]
+				if looksLikeURIHost(host) {
+					auth = before
+					break
+				}
+			}
+			off = hash + 1
+		}
+		at := strings.LastIndexByte(auth, '@')
+		if at < 0 {
+			continue
+		}
+		userinfo := auth[:at]
+		colon := strings.IndexByte(userinfo, ':')
+		if colon < 0 {
+			continue
+		}
+		if strings.IndexByte(userinfo[:colon], '=') >= 0 {
+			continue
+		}
+		passStart := authStart + colon + 1
+		passEnd := authStart + at
+		if passEnd-passStart < 3 || passEnd-passStart > 128 {
+			continue
+		}
+		if !plausiblePasswordArg(text[passStart:passEnd]) {
+			continue
+		}
+		spans = append(spans, scan.Span{
+			Start: passStart, End: passEnd, ValueStart: passStart, ValueEnd: passEnd,
+			Label: "[密钥]", Source: scan.SourceRule, RuleIndex: -1,
+		})
+	}
+	return spans
+}
+
+func detectCurlAuthUsers(text string, spans []scan.Span) []scan.Span {
+	for _, m := range reCurlAuthUser.FindAllStringSubmatchIndex(text, -1) {
+		start, end := firstMatchedGroup(m)
+		if start < 0 || start >= end {
+			continue
+		}
+		raw := text[start:end]
+		colon := strings.IndexByte(raw, ':')
+		if colon < 0 {
+			continue
+		}
+		var secStart, secEnd int
+		var ok bool
+		if pass := raw[colon+1:]; len(pass) >= 3 {
+			secStart, secEnd = start+colon+1, end
+			ok = plausiblePasswordArg(pass) && !looksLikeCode(pass)
+		} else if colon >= 8 {
+			// Token-as-username form such as "curl -u ghp_xxx:".
+			user := raw[:colon]
+			secStart, secEnd = start, start+colon
+			ok = plausibleSecretValue(user) && !looksLikeCode(user)
+		}
+		if !ok {
+			continue
+		}
+		spans = append(spans, scan.Span{
+			Start: secStart, End: secEnd, ValueStart: secStart, ValueEnd: secEnd,
+			Label: "[密钥]", Source: scan.SourceRule, RuleIndex: -1,
+		})
+	}
+	return spans
+}
+
 // detectPEMPrivateKeys locates full "-----BEGIN ... PRIVATE KEY-----" through
 // "-----END ... PRIVATE KEY-----" blocks, including encrypted blocks whose
-// header lines carry commas ("Proc-Type: 4,ENCRYPTED").
+// header lines carry commas ("Proc-Type: 4,ENCRYPTED") and JSON-escaped blocks
+// carrying literal "\n" line separators.
 func detectPEMPrivateKeys(text string, spans []scan.Span) []scan.Span {
 	const (
 		beginPrefix = "-----BEGIN "
@@ -303,6 +506,10 @@ func detectPEMPrivateKeys(text string, spans []scan.Span) []scan.Span {
 // header lines ("Key: Value") followed by base64 payload lines, rejecting code
 // snippets that merely mention BEGIN and END marker constants on the same page.
 func isValidPEMBody(inner string) bool {
+	if !strings.Contains(inner, "\n") && strings.Contains(inner, `\n`) {
+		inner = strings.ReplaceAll(inner, `\r\n`, "\n")
+		inner = strings.ReplaceAll(inner, `\n`, "\n")
+	}
 	inner = strings.Trim(inner, "\r\n")
 	inHeaders := true
 	base64Bytes := 0
@@ -369,11 +576,83 @@ func plausiblePrefixedKey(s string) bool {
 	return hasLetter && hasDigit && scan.Entropy(s[4:]) >= 2.8
 }
 
+func plausibleGCPKey(s string) bool {
+	if gcpExampleKeys[s] || isPlaceholderWord(s) || isRepeatedChar(s[4:]) {
+		return false
+	}
+	return scan.Entropy(s) >= 3.5
+}
+
+func plausibleDatabricksKey(s string) bool {
+	if isPlaceholderWord(s) || isRepeatedChar(s[4:]) {
+		return false
+	}
+	return scan.Entropy(s) >= 3.0
+}
+
+func plausibleAlibabaAK(s string) bool {
+	if len(s) < 16 || isPlaceholderWord(s) || isRepeatedChar(s[4:]) {
+		return false
+	}
+	hasLetter, hasDigit := false, false
+	for i := 4; i < len(s); i++ {
+		if isASCIILetter(s[i]) {
+			hasLetter = true
+		} else if isDigit(s[i]) {
+			hasDigit = true
+		}
+	}
+	return hasLetter && hasDigit && scan.Entropy(s) >= 2.5
+}
+
 func plausibleSecretValue(s string) bool {
 	if len(s) < 8 || isPlaceholderWord(s) {
 		return false
 	}
 	return scan.Entropy(s) >= 3.2
+}
+
+func plausibleCurlHeaderToken(s string) bool {
+	if len(s) < 8 || isPlaceholderWord(s) || looksLikeCode(s) {
+		return false
+	}
+	return scan.Entropy(s) >= 2.75
+}
+
+var secretRefPrefixes = []string{
+	"arn:", "env:", "vault:", "ssm:", "file:", "ref:", "secret:", "classpath:",
+	"kms:", "gcp:", "azure:", "op:", "s3:", "gs:",
+}
+
+func hasSecretRefPrefix(s string) bool {
+	lower := strings.ToLower(s)
+	for _, p := range secretRefPrefixes {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeURIHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	return strings.IndexByte(host, '.') > 0 || strings.IndexByte(host, ':') > 0
+}
+
+func plausibleQuotedSecret(s string) bool {
+	if strings.Contains(s, "://") || hasSecretRefPrefix(s) ||
+		looksLikeRelativePath(s) || looksLikeKebabIdent(s) {
+		return false
+	}
+	if !plausiblePasswordArg(s) || looksLikeIdentifier(s) || looksLikeCode(s) {
+		return false
+	}
+	return scan.Entropy(s) >= 2.5
 }
 
 func plausiblePasswordArg(s string) bool {

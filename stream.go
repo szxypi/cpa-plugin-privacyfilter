@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,8 +30,9 @@ type requestState struct {
 	channels map[string]*channelState
 	order    []string
 	// held is an SSE "event:" line whose "data:" line has not arrived yet.
-	held     []byte
-	restored int
+	held              []byte
+	restored          int
+	sawResponsesDelta bool
 }
 
 type channelKind uint8
@@ -60,6 +62,7 @@ func (st *requestState) resetStream() {
 	st.channels = nil
 	st.order = nil
 	st.held = nil
+	st.sawResponsesDelta = false
 }
 
 func (st *requestState) channel(key string, kind channelKind, mode escMode) *channelState {
@@ -109,6 +112,11 @@ func (st *requestState) applyDelta(js []byte, path string, ch *channelState, fin
 // processChunk rewrites one stream chunk. It returns nil when the chunk is
 // unchanged, and drop when the chunk must be held back entirely.
 func (st *requestState) processChunk(format string, body []byte) (out []byte, drop bool) {
+	// Keep a withheld SSE "event:" line intact if a blank line chunk arrives
+	// before its "data:" line; appending a blank line would break SSE framing.
+	if len(st.held) > 0 && len(bytes.TrimSpace(body)) == 0 {
+		return nil, true
+	}
 	data := body
 	merged := false
 	if len(st.held) > 0 {
@@ -380,6 +388,12 @@ func (st *requestState) claudeEvent(js []byte, canSynth bool) eventResult {
 	}
 }
 
+func isResponsesSummaryEvent(eventType string) bool {
+	return strings.HasSuffix(eventType, ".done") ||
+		eventType == "response.completed" ||
+		eventType == "response.incomplete"
+}
+
 // responsesEvent handles OpenAI Responses stream events.
 func (st *requestState) responsesEvent(js []byte, canSynth bool) eventResult {
 	eventType := gjson.GetBytes(js, "type").String()
@@ -389,16 +403,24 @@ func (st *requestState) responsesEvent(js []byte, canSynth bool) eventResult {
 	switch eventType {
 	case "response.output_text.delta", "response.refusal.delta":
 		key = "r:" + itemID + ":" + gjson.GetBytes(js, "content_index").Raw
-	case "response.function_call_arguments.delta":
+	case "response.function_call_arguments.delta", "response.mcp_call_arguments.delta":
 		key, mode = "r:"+itemID, modeJSON
-	case "response.custom_tool_call_input.delta":
+	case "response.custom_tool_call_input.delta", "response.code_interpreter_call_code.delta":
 		key = "r:" + itemID
 	default:
 		if strings.HasPrefix(eventType, "response.reasoning") {
 			return eventResult{}
 		}
-		return eventResult{synth: st.flush(canSynth, all), out: st.restoreWhole(js)}
+		synth := st.flush(canSynth, all)
+		var out []byte
+		if st.sawResponsesDelta && isResponsesSummaryEvent(eventType) {
+			out = st.r.restoreJSONQuiet(js)
+		} else {
+			out = st.restoreWhole(js)
+		}
+		return eventResult{synth: synth, out: out}
 	}
+	st.sawResponsesDelta = true
 	res := eventResult{synth: st.flush(canSynth, func(k string, _ *channelState) bool { return k != key })}
 	ch := st.channel(key, chResponses, mode)
 	ch.event = eventType
@@ -423,39 +445,41 @@ func (st *requestState) openaiChunk(js []byte) []byte {
 		}
 	}
 	for pos, choice := range choices.Array() {
+		finish := choice.Get("finish_reason")
+		final := finish.Type == gjson.String && finish.String() != ""
 		delta := choice.Get("delta")
-		if !delta.Exists() {
+		if !delta.Exists() && !final {
 			continue
 		}
 		choiceIndex := int64(pos)
 		if idx := choice.Get("index"); idx.Exists() {
 			choiceIndex = idx.Int()
 		}
-		finish := choice.Get("finish_reason")
-		final := finish.Exists() && finish.Type != gjson.Null
 		base := "choices." + strconv.Itoa(pos) + ".delta"
 		touched := map[string]bool{}
 
-		if delta.Get("content").Type == gjson.String {
-			key := "o:" + strconv.FormatInt(choiceIndex, 10) + ":c"
-			ch := st.channel(key, chOpenAIContent, modeRaw)
-			ch.index = choiceIndex
-			apply(st.applyDelta(out, base+".content", ch, final))
-			touched[key] = true
-		}
-		for toolPos, call := range delta.Get("tool_calls").Array() {
-			if call.Get("function.arguments").Type != gjson.String {
-				continue
+		if delta.Exists() {
+			if delta.Get("content").Type == gjson.String {
+				key := "o:" + strconv.FormatInt(choiceIndex, 10) + ":c"
+				ch := st.channel(key, chOpenAIContent, modeRaw)
+				ch.index = choiceIndex
+				apply(st.applyDelta(out, base+".content", ch, final))
+				touched[key] = true
 			}
-			toolIndex := int64(toolPos)
-			if idx := call.Get("index"); idx.Exists() {
-				toolIndex = idx.Int()
+			for toolPos, call := range delta.Get("tool_calls").Array() {
+				if call.Get("function.arguments").Type != gjson.String {
+					continue
+				}
+				toolIndex := int64(toolPos)
+				if idx := call.Get("index"); idx.Exists() {
+					toolIndex = idx.Int()
+				}
+				key := "o:" + strconv.FormatInt(choiceIndex, 10) + ":t:" + strconv.FormatInt(toolIndex, 10)
+				ch := st.channel(key, chOpenAITool, modeJSON)
+				ch.index, ch.tool = choiceIndex, toolIndex
+				apply(st.applyDelta(out, base+".tool_calls."+strconv.Itoa(toolPos)+".function.arguments", ch, final))
+				touched[key] = true
 			}
-			key := "o:" + strconv.FormatInt(choiceIndex, 10) + ":t:" + strconv.FormatInt(toolIndex, 10)
-			ch := st.channel(key, chOpenAITool, modeJSON)
-			ch.index, ch.tool = choiceIndex, toolIndex
-			apply(st.applyDelta(out, base+".tool_calls."+strconv.Itoa(toolPos)+".function.arguments", ch, final))
-			touched[key] = true
 		}
 
 		if len(touched) == 0 && !final {
@@ -483,7 +507,15 @@ func (st *requestState) openaiChunk(js []byte) []byte {
 					call := []byte(`{"index":` + strconv.FormatInt(ch.tool, 10) + `,"function":{"arguments":`)
 					call = appendJSONString(call, tail)
 					call = append(call, "}}"...)
-					rewritten, err = sjson.SetRawBytes(out, base+".tool_calls.-1", call)
+					if gjson.GetBytes(out, base+".tool_calls").IsArray() {
+						rewritten, err = sjson.SetRawBytes(out, base+".tool_calls.-1", call)
+					} else {
+						arr := make([]byte, 0, len(call)+2)
+						arr = append(arr, '[')
+						arr = append(arr, call...)
+						arr = append(arr, ']')
+						rewritten, err = sjson.SetRawBytes(out, base+".tool_calls", arr)
+					}
 				}
 				if err == nil {
 					apply(rewritten)
@@ -521,7 +553,8 @@ func (st *requestState) geminiChunk(js []byte) []byte {
 		if idx := candidate.Get("index"); idx.Exists() {
 			candidateIndex = idx.Int()
 		}
-		final := candidate.Get("finishReason").Exists()
+		fr := candidate.Get("finishReason")
+		final := fr.Type == gjson.String && fr.String() != "" && fr.String() != "FINISH_REASON_UNSPECIFIED"
 		key := "g:" + strconv.FormatInt(candidateIndex, 10)
 		ch := st.channel(key, chGeminiText, modeRaw)
 		partsPath := prefix + "candidates." + strconv.Itoa(pos) + ".content.parts"
@@ -571,17 +604,24 @@ func (st *requestState) geminiChunk(js []byte) []byte {
 	return out
 }
 
+const defaultMaxStates = 8192
+
 // stateRegistry holds request states between the before-auth hook and the
 // response hooks.
 type stateRegistry struct {
-	mu        sync.Mutex
-	states    map[string]*requestState
-	lastSweep time.Time
-	ttl       time.Duration
+	mu         sync.RWMutex
+	states     map[string]*requestState
+	lastSweep  time.Time
+	ttl        time.Duration
+	maxEntries int
 }
 
 func newStateRegistry() *stateRegistry {
-	return &stateRegistry{states: make(map[string]*requestState, 64), ttl: 2 * time.Hour}
+	return &stateRegistry{
+		states:     make(map[string]*requestState, 64),
+		ttl:        2 * time.Hour,
+		maxEntries: defaultMaxStates,
+	}
 }
 
 func (reg *stateRegistry) put(id string, st *requestState) {
@@ -594,8 +634,7 @@ func (reg *stateRegistry) put(id string, st *requestState) {
 	}
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	reg.states[id] = st
-	if now.Sub(reg.lastSweep) > time.Minute {
+	if now.Sub(reg.lastSweep) > time.Minute || (reg.maxEntries > 0 && len(reg.states) >= reg.maxEntries) {
 		reg.lastSweep = now
 		for key, candidate := range reg.states {
 			if now.Sub(candidate.created) > reg.ttl {
@@ -603,14 +642,40 @@ func (reg *stateRegistry) put(id string, st *requestState) {
 			}
 		}
 	}
+	if reg.maxEntries > 0 && len(reg.states) >= reg.maxEntries {
+		if _, exists := reg.states[id]; !exists {
+			reg.evictOldestLocked()
+		}
+	}
+	reg.states[id] = st
+}
+
+func (reg *stateRegistry) evictOldestLocked() {
+	type item struct {
+		key     string
+		created time.Time
+	}
+	items := make([]item, 0, len(reg.states))
+	for key, st := range reg.states {
+		items = append(items, item{key: key, created: st.created})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].created.Before(items[j].created) })
+	target := reg.maxEntries - 1 - reg.maxEntries/10
+	if target < 0 {
+		target = 0
+	}
+	drop := len(items) - target
+	for i := 0; i < drop && i < len(items); i++ {
+		delete(reg.states, items[i].key)
+	}
 }
 
 func (reg *stateRegistry) get(id string) *requestState {
 	if id == "" {
 		return nil
 	}
-	reg.mu.Lock()
-	defer reg.mu.Unlock()
+	reg.mu.RLock()
+	defer reg.mu.RUnlock()
 	return reg.states[id]
 }
 
@@ -626,7 +691,7 @@ func (reg *stateRegistry) take(id string) *requestState {
 }
 
 func (reg *stateRegistry) len() int {
-	reg.mu.Lock()
-	defer reg.mu.Unlock()
+	reg.mu.RLock()
+	defer reg.mu.RUnlock()
 	return len(reg.states)
 }

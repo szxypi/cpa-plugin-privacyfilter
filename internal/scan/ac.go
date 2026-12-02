@@ -1,15 +1,13 @@
 package scan
 
 // matcher is an ASCII-case-folded Aho-Corasick automaton compiled down to a
-// dense DFA: exactly one table lookup per input byte, with no fail-link walking
-// at match time. It answers a single question for a whole text in one pass:
-// which of the N patterns occur at least once?
-//
-// The gitleaks rule set carries ~290 keywords across ~220 rules. Testing them
-// with strings.Contains costs one full pass per keyword (measured 10.8ms for a
-// 187KB payload); the automaton replaces that with a single pass.
+// dense DFA with byte-equivalence-class compression: unused bytes collapse to
+// class 0 and uppercase ASCII folds into lowercase in the lookup table, giving
+// one branchless table lookup per input byte with a compact transition table.
 type matcher struct {
-	// next is the flattened transition table: next[state<<8|byte].
+	class  [256]uint8
+	stride int
+	// next is the flattened transition table: next[state*stride + class[byte]].
 	next []int32
 	// emit[state] lists the pattern ids that end at this state (suffix
 	// outputs already merged in, so a state's list is complete).
@@ -26,13 +24,29 @@ func foldByte(c byte) byte {
 // newMatcher compiles patterns into the automaton. Empty patterns are ignored;
 // pattern ids are the indexes into the supplied slice.
 func newMatcher(patterns []string) *matcher {
+	var class [256]uint8
+	nextClass := uint8(1)
+	for _, pattern := range patterns {
+		for i := 0; i < len(pattern); i++ {
+			c := foldByte(pattern[i])
+			if class[c] == 0 {
+				class[c] = nextClass
+				nextClass++
+			}
+		}
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		class[c] = class[c+('a'-'A')]
+	}
+	stride := int(nextClass)
+
 	type node struct {
-		next [256]int32
+		next []int32
 		emit []int32
 		fail int32
 	}
 	newNode := func() node {
-		var n node
+		n := node{next: make([]int32, stride)}
 		for i := range n.next {
 			n.next[i] = -1
 		}
@@ -46,7 +60,7 @@ func newMatcher(patterns []string) *matcher {
 		}
 		cur := int32(0)
 		for i := 0; i < len(pattern); i++ {
-			c := foldByte(pattern[i])
+			c := class[pattern[i]]
 			if nodes[cur].next[c] < 0 {
 				nodes = append(nodes, newNode())
 				nodes[cur].next[c] = int32(len(nodes) - 1)
@@ -59,7 +73,7 @@ func newMatcher(patterns []string) *matcher {
 	// Breadth-first pass: resolve fail links, merge suffix outputs, and turn
 	// the goto function into a total transition function.
 	queue := make([]int32, 0, len(nodes))
-	for c := 0; c < 256; c++ {
+	for c := 0; c < stride; c++ {
 		child := nodes[0].next[c]
 		if child < 0 {
 			nodes[0].next[c] = 0
@@ -76,7 +90,7 @@ func newMatcher(patterns []string) *matcher {
 			merged = append(merged, suffix...)
 			nodes[u].emit = merged
 		}
-		for c := 0; c < 256; c++ {
+		for c := 0; c < stride; c++ {
 			child := nodes[u].next[c]
 			fallback := nodes[nodes[u].fail].next[c]
 			if child < 0 {
@@ -89,11 +103,13 @@ func newMatcher(patterns []string) *matcher {
 	}
 
 	m := &matcher{
-		next: make([]int32, len(nodes)*256),
-		emit: make([][]int32, len(nodes)),
+		class:  class,
+		stride: stride,
+		next:   make([]int32, len(nodes)*stride),
+		emit:   make([][]int32, len(nodes)),
 	}
 	for i := range nodes {
-		copy(m.next[i*256:(i+1)*256], nodes[i].next[:])
+		copy(m.next[i*stride:(i+1)*stride], nodes[i].next)
 		m.emit[i] = nodes[i].emit
 	}
 	return m
@@ -101,15 +117,15 @@ func newMatcher(patterns []string) *matcher {
 
 // scan marks hit[id] for every pattern id that occurs in text.
 func (m *matcher) scan(text string, hit []bool) {
+	class := &m.class
+	stride := m.stride
+	next := m.next
+	emit := m.emit
 	state := int32(0)
 	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		state = m.next[int(state)<<8|int(c)]
-		if emit := m.emit[state]; len(emit) != 0 {
-			for _, id := range emit {
+		state = next[int(state)*stride+int(class[text[i]])]
+		if hits := emit[state]; len(hits) != 0 {
+			for _, id := range hits {
 				hit[id] = true
 			}
 		}
@@ -121,14 +137,14 @@ func (m *matcher) containsAny(text string) bool {
 	if m == nil {
 		return false
 	}
+	class := &m.class
+	stride := m.stride
+	next := m.next
+	emit := m.emit
 	state := int32(0)
 	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		state = m.next[int(state)<<8|int(c)]
-		if len(m.emit[state]) != 0 {
+		state = next[int(state)*stride+int(class[text[i]])]
+		if len(emit[state]) != 0 {
 			return true
 		}
 	}

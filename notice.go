@@ -62,7 +62,7 @@ func injectNotice(body []byte, format, notice string) []byte {
 			return set("system", appendText(system.String()))
 		case system.IsArray():
 			return set("system.-1", textBlock("text"))
-		case !system.Exists():
+		case !system.Exists() || system.Type == gjson.Null:
 			return set("system", append(append([]byte{'['}, textBlock("text")...), ']'))
 		}
 	case formatOpenAI:
@@ -103,7 +103,7 @@ func injectNotice(body []byte, format, notice string) []byte {
 	case formatGemini:
 		for _, key := range []string{"systemInstruction", "system_instruction"} {
 			instruction := gjson.GetBytes(body, key)
-			if !instruction.Exists() {
+			if !instruction.Exists() || instruction.Type == gjson.Null {
 				continue
 			}
 			if instruction.Get("parts").IsArray() {

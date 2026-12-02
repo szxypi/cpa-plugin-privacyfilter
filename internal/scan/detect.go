@@ -164,8 +164,8 @@ func luhnValid(num string) bool {
 // passes that provably cannot match: an email needs '@', the three numeric
 // detectors need a digit run of their minimum length, and IPv4 needs a
 // digit-dot-digit sequence somewhere in the text.
-func detectPII(text string, sig *signals, spans []span) []span {
-	if sig.hasAt {
+func detectPII(text string, sig *signals, skip SkipMask, spans []span) []span {
+	if skip&SkipEmail == 0 && sig.hasAt {
 		for _, m := range reEmail.FindAllStringIndex(text, -1) {
 			// SSH-style URL user@host:path is not an email address.
 			if m[1] < len(text) && text[m[1]] == ':' &&
@@ -178,28 +178,28 @@ func detectPII(text string, sig *signals, spans []span) []span {
 			spans = append(spans, span{start: m[0], end: m[1], label: "[邮箱]", source: SourcePII})
 		}
 	}
-	if sig.maxDigitRun >= 11 {
+	if skip&SkipPhone == 0 && sig.maxDigitRun >= 11 {
 		for _, m := range rePhoneCN.FindAllStringIndex(text, -1) {
 			if digitBounded(text, m[0], m[1]) {
 				spans = append(spans, span{start: m[0], end: m[1], label: "[电话]", source: SourcePII})
 			}
 		}
 	}
-	if sig.maxDigitRun >= 17 {
+	if skip&SkipIDCard == 0 && sig.maxDigitRun >= 17 {
 		for _, m := range reIDCard.FindAllStringIndex(text, -1) {
 			if digitBounded(text, m[0], m[1]) {
 				spans = append(spans, span{start: m[0], end: m[1], label: "[身份证]", source: SourcePII})
 			}
 		}
 	}
-	if sig.hasIPv4 {
+	if skip&SkipIP == 0 && sig.hasIPv4 {
 		for _, m := range reIPv4.FindAllStringIndex(text, -1) {
 			if ipBounded(text, m[0], m[1]) {
 				spans = append(spans, span{start: m[0], end: m[1], label: "[IP]", source: SourcePII})
 			}
 		}
 	}
-	if sig.maxDigitRun >= 13 {
+	if skip&SkipCard == 0 && sig.maxDigitRun >= 13 {
 		for _, m := range reBankCard.FindAllStringIndex(text, -1) {
 			if digitBounded(text, m[0], m[1]) && luhnValid(text[m[0]:m[1]]) {
 				spans = append(spans, span{start: m[0], end: m[1], label: "[银行卡]", source: SourcePII})
@@ -232,45 +232,38 @@ func isOnPathOrURLBoundary(text string, start, end int) bool {
 	return false
 }
 
-func hasSecretContext(text string, start, end int) bool {
-	lo := start - contextLookback
-	if lo < 0 {
-		lo = 0
-	}
-	return reSecretContext.MatchString(text[lo:end])
-}
-
-func hasStrongSecretContext(text string, start, end int) bool {
+// secretContextStrength checks once whether a secret-ish keyword sits near
+// [start, end) and whether only assignment punctuation separates them.
+func secretContextStrength(text string, start, end int) (hasContext, isStrong bool) {
 	lo := start - contextLookback
 	if lo < 0 {
 		lo = 0
 	}
 	if reAuthHeaderPrefix.MatchString(text[lo:start]) {
-		return true
+		return true, true
 	}
 	region := text[lo:end]
 	locs := reSecretContext.FindAllStringIndex(region, -1)
 	if len(locs) == 0 {
-		return false
+		return false, false
 	}
 	last := locs[len(locs)-1]
 	candStartInRegion := start - lo
-	if last[0] >= candStartInRegion {
-		return true
-	}
-	// A keyword alternative with a non-token byte inside it ("api key",
-	// "access key") can start before the candidate and end inside it. Then no
-	// byte separates keyword and candidate, which is the empty-gap case below.
-	if last[1] > candStartInRegion {
-		return true
+	if last[0] >= candStartInRegion || last[1] > candStartInRegion {
+		return true, true
 	}
 	between := region[last[1]:candStartInRegion]
 	for i := 0; i < len(between); i++ {
 		if strings.IndexByte(assignmentChars, between[i]) < 0 {
-			return false
+			return true, false
 		}
 	}
-	return true
+	return true, true
+}
+
+func hasStrongSecretContext(text string, start, end int) bool {
+	_, strong := secretContextStrength(text, start, end)
+	return strong
 }
 
 func isTemplateVar(s string) bool { return reTemplateVar.MatchString(s) }

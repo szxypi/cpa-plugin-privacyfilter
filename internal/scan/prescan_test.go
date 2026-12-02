@@ -136,3 +136,101 @@ func TestStrongSecretContextStraddlingKeyword(t *testing.T) {
 		t.Fatalf("weak context misclassified as strong: %q", weak)
 	}
 }
+
+func TestKeepFullValueForNamedAndRepeatedSubgroups(t *testing.T) {
+	scanner := newTestScanner(t)
+	// Base64-encoded JWT starting with ZXlKaGJHY2lPaU (named group (?P<alg>...)).
+	b64JWT := "ZXlK" + "aGJHY2lPaU" + strings.Repeat("pXVCJ9LmV5S", 6) + "=="
+	spans := scanner.Detect("payload=" + b64JWT + " end")
+	found := false
+	for _, sp := range spans {
+		if sp.Rule == "jwt-base64" {
+			found = true
+			if got := ("payload=" + b64JWT + " end")[sp.ValueStart:sp.ValueEnd]; got != b64JWT {
+				t.Fatalf("jwt-base64 narrowed to %q, want full token %q", got, b64JWT)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected jwt-base64 span, got %+v", spans)
+	}
+}
+
+func TestEnclosingLineSplitsEscapedNewlinesAndSingularRuleAllowlist(t *testing.T) {
+	// Literal \n inside JSON-escaped text must separate lines so an import on
+	// an earlier line does not allowlist a secret on a later line.
+	secret := "Z9x8C7v6" + "B5n4M3k2" + "J1h0P4q5"
+	escaped := `import { foo } from "bar"\nconst api_key = "` + secret + `"`
+	start := strings.Index(escaped, secret)
+	line := enclosingLine(escaped, start, start+len(secret))
+	if strings.Contains(line, "import") {
+		t.Fatalf("enclosingLine crossed escaped newline: %q", line)
+	}
+
+	// Custom TOML using singular [rules.allowlist] must be honoured.
+	doc := `
+[[rules]]
+id = "custom-token"
+regex = 'ctok_[A-Za-z0-9]{12}'
+keywords = ["ctok_"]
+[rules.allowlist]
+stopwords = ["allowme"]
+`
+	rules, skipped, err := LoadRules([]byte(doc), nil)
+	if err != nil || skipped != 0 || len(rules) != 1 {
+		t.Fatalf("LoadRules failed: rules=%d skipped=%d err=%v", len(rules), skipped, err)
+	}
+	sc := New(rules, skipped)
+	allowed := "ctok_" + "allowme12345"
+	blocked := "ctok_" + "x9K2mP7qR4vW"
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{allowed, true},
+		{blocked, false},
+	} {
+		spans := sc.Detect(tc.text)
+		if len(spans) != 1 {
+			t.Fatalf("expected 1 span for %q, got %+v", tc.text, spans)
+		}
+		if got := sc.Allowlisted(tc.text, spans[0], spans[0].ValueStart, spans[0].ValueEnd); got != tc.want {
+			t.Fatalf("Allowlisted(%q) = %v, want %v", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestDetectFilteredAndLargeWindowParity(t *testing.T) {
+	scanner := newTestScanner(t)
+	sample := "mail a@example.com tel 13800138000 ip 10.20.30.40 key " + "ghp_" + "016C7869C1AE4A4EBFDEE0A1CBF9C8B0EF37"
+	noPII := scanner.DetectFiltered(sample, SkipAllPII)
+	for _, sp := range noPII {
+		if sp.Source == SourcePII {
+			t.Fatalf("SkipAllPII still returned PII span: %+v", sp)
+		}
+	}
+	noKeys := scanner.DetectFiltered(sample, SkipKeys)
+	for _, sp := range noKeys {
+		if sp.Source != SourcePII {
+			t.Fatalf("SkipKeys still returned non-PII span: %+v", sp)
+		}
+	}
+	if allSkipped := scanner.DetectFiltered(sample, SkipKeys|SkipAllPII); len(allSkipped) != 0 {
+		t.Fatalf("expected empty result when everything skipped, got %+v", allSkipped)
+	}
+
+	// Sparse keyword hits in a >64KB payload must match upstream Redact byte-for-byte.
+	var b strings.Builder
+	filler := strings.Repeat("ordinary log line without secrets or markers here 012345\n", 1500)
+	b.WriteString(filler)
+	b.WriteString("export GITHUB_TOKEN=" + "ghp_" + "016C7869C1AE4A4EBFDEE0A1CBF9C8B0EF37\n")
+	b.WriteString(filler)
+	b.WriteString("export AWS_ACCESS_KEY_ID=" + "AKIA" + "IOSFODNN7EXAMPLE\n")
+	large := b.String()
+	ref := newUpstream(t)
+	want := ref.Redact(large)
+	got := scanner.Redact(large)
+	if got.Redacted != want.Redacted || got.Count != want.Count {
+		t.Fatalf("large sparse payload diverged: want count=%d got count=%d", want.Count, got.Count)
+	}
+}

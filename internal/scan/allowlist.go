@@ -126,11 +126,30 @@ func (a *allowlist) matches(secret, fullMatch string, lineFn func() string) bool
 	return a.stopwords != nil && a.stopwords.containsAny(secret)
 }
 
+const maxLineRadius = 4096
+
 func enclosingLine(text string, start, end int) string {
-	lo := strings.LastIndexByte(text[:start], '\n') + 1
-	hi := len(text)
-	if nl := strings.IndexByte(text[end:], '\n'); nl >= 0 {
+	loBound := start - maxLineRadius
+	if loBound < 0 {
+		loBound = 0
+	}
+	lo := loBound
+	if nl := strings.LastIndexByte(text[loBound:start], '\n'); nl >= 0 {
+		lo = loBound + nl + 1
+	}
+	if esc := strings.LastIndex(text[lo:start], `\n`); esc >= 0 {
+		lo = lo + esc + 2
+	}
+	hiBound := end + maxLineRadius
+	if hiBound > len(text) {
+		hiBound = len(text)
+	}
+	hi := hiBound
+	if nl := strings.IndexByte(text[end:hiBound], '\n'); nl >= 0 {
 		hi = end + nl
+	}
+	if esc := strings.Index(text[end:hi], `\n`); esc >= 0 {
+		hi = end + esc
 	}
 	return text[lo:hi]
 }

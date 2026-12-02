@@ -10,7 +10,7 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-var pluginVersion = "0.5.0"
+var pluginVersion = "0.5.1"
 
 // assemblePlugin builds a plugin instance around a vault chosen by vaultFor.
 func assemblePlugin(cfg privacyFilterConfig, pluginDir string, states *stateRegistry, vaultFor func(*placeholderFormat) *vault) (*privacyFilterPlugin, error) {
@@ -77,7 +77,7 @@ func buildPlugin(configYAML []byte, pluginDir string) (pluginapi.Plugin, error) 
 	p, errAssemble := assemblePlugin(cfg, pluginDir, shared.states, func(format *placeholderFormat) *vault {
 		shared.Lock()
 		defer shared.Unlock()
-		vaultKey := fmt.Sprintf("%s|%s|%s|%d|%d", format.style, format.prefix, dataDir, cfg.vaultMaxEntries(), cfg.literalMinBytes())
+		vaultKey := fmt.Sprintf("%s|%s|%s", format.style, format.prefix, dataDir)
 		if shared.vault == nil || shared.vaultKey != vaultKey {
 			key, errKey := loadOrCreateKey(dataDir)
 			if errKey != nil {
@@ -86,6 +86,8 @@ func buildPlugin(configYAML []byte, pluginDir string) (pluginapi.Plugin, error) 
 			}
 			shared.vault = newVault(format, key, cfg.vaultMaxEntries(), cfg.literalMinBytes())
 			shared.vaultKey = vaultKey
+		} else {
+			shared.vault.reconfigure(cfg.vaultMaxEntries(), cfg.literalMinBytes())
 		}
 		return shared.vault
 	})

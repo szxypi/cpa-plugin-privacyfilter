@@ -50,45 +50,100 @@ YAML
   exit 1
 fi
 
-# The library must be readable by the cliproxy service user but not writable by it.
-install -o root -g cliproxy -m 0550 "${ARTIFACT}" "${PLUGIN_DIR}/${PLUGIN_ID}-v${VERSION}.so"
-log "installed ${PLUGIN_DIR}/${PLUGIN_ID}-v${VERSION}.so"
+[[ -d "${PLUGIN_DIR}" ]] || install -d -o root -g cliproxy -m 0750 "${PLUGIN_DIR}"
 
-# Leaving older versions behind makes plugin selection ambiguous.
-for stale in "${PLUGIN_DIR}/${PLUGIN_ID}-v"*.so; do
-  [[ -e "${stale}" ]] || continue
-  if [[ "$(basename "${stale}")" != "${PLUGIN_ID}-v${VERSION}.so" ]]; then
-    rm -f "${stale}"
-    log "removed stale $(basename "${stale}")"
+TARGET="${PLUGIN_DIR}/${PLUGIN_ID}-v${VERSION}.so"
+BACKUP_DIR="$(mktemp -d "/tmp/${PLUGIN_ID}-deploy-backup.XXXXXX")"
+TMP_SO="$(mktemp "${PLUGIN_DIR}/.${PLUGIN_ID}-v${VERSION}.so.XXXXXX")"
+BACKED_UP=0
+
+cleanup_staging() {
+  rm -f "${TMP_SO}"
+  if [[ "${BACKED_UP}" -eq 0 && -n "${BACKUP_DIR}" ]]; then
+    rm -rf "${BACKUP_DIR}"
   fi
+}
+trap cleanup_staging EXIT
+
+# Stage on the target filesystem so the replacement rename is atomic, and keep
+# the previous library outside PLUGIN_DIR until the new service invocation
+# confirms registration.
+install -o root -g cliproxy -m 0550 "${ARTIFACT}" "${TMP_SO}"
+
+for existing in "${PLUGIN_DIR}/${PLUGIN_ID}-v"*.so; do
+  [[ -e "${existing}" ]] || continue
+  mv "${existing}" "${BACKUP_DIR}/"
+  BACKED_UP=1
+  log "backed up $(basename "${existing}")"
 done
 
+mv -f "${TMP_SO}" "${TARGET}"
+log "installed ${TARGET}"
+
+rollback() {
+  log "rolling back failed deployment of v${VERSION}"
+  rm -f "${TARGET}"
+  if [[ "${BACKED_UP}" -eq 1 ]]; then
+    for saved in "${BACKUP_DIR}/${PLUGIN_ID}-v"*.so; do
+      [[ -e "${saved}" ]] || continue
+      mv -f "${saved}" "${PLUGIN_DIR}/"
+      log "restored $(basename "${saved}")"
+    done
+    /usr/local/sbin/cli-proxy-api-restart || true
+  fi
+  rm -rf "${BACKUP_DIR}"
+}
+
+RESTART_TS="$(date '+%Y-%m-%d %H:%M:%S')"
 # Wait for in-flight requests first: a restart under load crashed CPA in the past.
-/usr/local/sbin/cli-proxy-api-restart
+if ! /usr/local/sbin/cli-proxy-api-restart; then
+  rollback
+  log "restart script failed"
+  exit 1
+fi
+
 sleep 5
-systemctl is-active --quiet "${SERVICE}" || { log "${SERVICE} did not come back up"; exit 1; }
+if ! systemctl is-active --quiet "${SERVICE}"; then
+  rollback
+  log "${SERVICE} did not come back up"
+  exit 1
+fi
+
+INVOCATION_ID="$(systemctl show -p InvocationID --value "${SERVICE}" || true)"
+read_service_log() {
+  if [[ -n "${INVOCATION_ID}" ]]; then
+    journalctl -u "${SERVICE}" "_SYSTEMD_INVOCATION_ID=${INVOCATION_ID}" --no-pager
+  else
+    journalctl -u "${SERVICE}" --since "${RESTART_TS}" --no-pager
+  fi
+}
 
 # journald can lag a second or two behind the restart, so poll rather than
 # reading the log once. Capture the log first: `journalctl | grep -q` dies of
 # SIGPIPE once grep matches, and `set -o pipefail` would read that as a failure.
 REGISTERED=0
-for _ in $(seq 1 10); do
-  LOG="$(journalctl -u "${SERVICE}" --since "2 minutes ago" --no-pager)"
-  if grep -q "plugin registered plugin_id=${PLUGIN_ID} .*version=${VERSION}" <<<"${LOG}"; then
+for _ in $(seq 1 15); do
+  LOG="$(read_service_log)"
+  if grep -F "plugin registered plugin_id=${PLUGIN_ID} " <<<"${LOG}" \
+    | awk -v want="version=${VERSION}" '{ for (i = 1; i <= NF; i++) if ($i == want) found = 1 } END { exit(found ? 0 : 1) }'; then
     REGISTERED=1
     break
   fi
   sleep 1
 done
-if [[ "${REGISTERED}" -eq 1 ]]; then
-  log "registered v${VERSION}"
-else
+
+if [[ "${REGISTERED}" -ne 1 ]]; then
+  rollback
   log "service is up but v${VERSION} was not registered; check journalctl -u ${SERVICE}"
   exit 1
 fi
 
-RULES="$(journalctl -u "${SERVICE}" --since "2 minutes ago" --no-pager | grep -o 'privacy filter loaded: [0-9]* rules' | tail -n1)"
+rm -rf "${BACKUP_DIR}"
+log "registered v${VERSION}"
+
+FINAL_LOG="$(read_service_log)"
+RULES="$(grep -o 'privacy filter loaded: [0-9]* rules' <<<"${FINAL_LOG}" | tail -n1 || true)"
 [[ -n "${RULES}" ]] && log "${RULES}"
-MODE="$(journalctl -u "${SERVICE}" --since "2 minutes ago" --no-pager | grep -o 'privacy filter mode: .*' | tail -n1 | tr -d '"')"
+MODE="$(grep -o 'privacy filter mode: .*' <<<"${FINAL_LOG}" | tail -n1 | tr -d '"' || true)"
 [[ -n "${MODE}" ]] && log "${MODE}"
 log "done"

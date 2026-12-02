@@ -8,6 +8,8 @@
 //   - the same pass derives byte-class signals ('@', digit runs, token runs)
 //     that let whole PII / entropy regex passes be skipped,
 //   - no lower-cased copy of the text is allocated,
+//   - large texts use keyword-windowed and chunked regex scanning so Go RE2
+//     stays on its fast backtrack path instead of scanning megabytes in PikeVM,
 //   - rule compilation happens once per configuration load, never per request.
 package scan
 
@@ -15,6 +17,31 @@ import (
 	"sort"
 	"strings"
 	"sync"
+)
+
+// SkipMask selectively disables detector families inside DetectFiltered.
+type SkipMask uint8
+
+const (
+	SkipKeys SkipMask = 1 << iota
+	SkipEmail
+	SkipPhone
+	SkipIDCard
+	SkipIP
+	SkipCard
+	SkipAllPII = SkipEmail | SkipPhone | SkipIDCard | SkipIP | SkipCard
+)
+
+const (
+	// largeTextThreshold enables AC position tracking and keyword-windowed
+	// regex scanning on large fields.
+	largeTextThreshold = 64 * 1024
+	// maxTrackedPositions caps recorded keyword positions per pattern id;
+	// patterns exceeding this fall back to a full-text scan.
+	maxTrackedPositions = 512
+	windowPadBefore     = 128
+	windowPadAfter      = 512
+	windowSnapLimit     = 256
 )
 
 // Result is the outcome of one Redact call.
@@ -57,8 +84,15 @@ type signals struct {
 	tokenRuns []span
 }
 
+type textWindow struct {
+	lo, hi int
+}
+
 type scratch struct {
 	patHit    []bool
+	patPos    [][]int
+	patOver   []bool
+	windows   []textWindow
 	spans     []span
 	tokenRuns []span
 }
@@ -116,6 +150,9 @@ func New(rules []Rule, skipped int) *Scanner {
 	s.scratch.New = func() any {
 		return &scratch{
 			patHit:    make([]bool, s.patterns),
+			patPos:    make([][]int, s.patterns),
+			patOver:   make([]bool, s.patterns),
+			windows:   make([]textWindow, 0, 16),
 			spans:     make([]span, 0, 16),
 			tokenRuns: make([]span, 0, 16),
 		}
@@ -157,7 +194,7 @@ type Span struct {
 	Label      string
 	Source     Source
 	// ValueStart and ValueEnd equal Start and End, except for a rule match
-	// without a secretGroup, where they cover the first capturing group:
+	// without a secretGroup whose first capturing group holds the secret value:
 	// `token: abc123` -> `abc123`.
 	ValueStart, ValueEnd int
 	// MinEntropy is the rule's entropy threshold, 0 when it has none.
@@ -214,11 +251,17 @@ func (s *Scanner) Allowlisted(text string, sp Span, valueStart, valueEnd int) bo
 // Redact is exactly Merge(Detect(text)) applied to the text. It is safe for
 // concurrent use.
 func (s *Scanner) Detect(text string) []Span {
-	if text == "" {
+	return s.DetectFiltered(text, 0)
+}
+
+// DetectFiltered returns raw detections in text while skipping any detector
+// families set in skip. It is safe for concurrent use.
+func (s *Scanner) DetectFiltered(text string, skip SkipMask) []Span {
+	if text == "" || skip&(SkipKeys|SkipAllPII) == (SkipKeys|SkipAllPII) {
 		return nil
 	}
 	var out []Span
-	s.detect(text, func(spans []span) {
+	s.detect(text, skip, func(spans []span) {
 		if len(spans) == 0 {
 			return
 		}
@@ -265,27 +308,47 @@ func Merge(spans []Span) []Span {
 	return merged
 }
 
-// detect runs every detector over text and hands the raw spans to use. The
-// slice is scratch storage and is only valid inside use.
-func (s *Scanner) detect(text string, use func([]span)) {
+// detect runs every enabled detector over text and hands the raw spans to use.
+// The slice is scratch storage and is only valid inside use.
+func (s *Scanner) detect(text string, skip SkipMask, use func([]span)) {
 	work := s.scratch.Get().(*scratch)
 	defer func() {
 		work.spans = work.spans[:0]
 		work.tokenRuns = work.tokenRuns[:0]
+		work.windows = work.windows[:0]
 		s.scratch.Put(work)
 	}()
 	if len(work.patHit) < s.patterns {
 		work.patHit = make([]bool, s.patterns)
+		work.patPos = make([][]int, s.patterns)
+		work.patOver = make([]bool, s.patterns)
 	}
 	patHit := work.patHit[:s.patterns]
 	clear(patHit)
 
-	sig := s.prescan(text, patHit, work.tokenRuns[:0])
+	trackPos := skip&SkipKeys == 0 && len(text) >= largeTextThreshold
+	if trackPos {
+		clear(work.patOver[:s.patterns])
+		for i := 0; i < s.patterns; i++ {
+			work.patPos[i] = work.patPos[i][:0]
+		}
+	}
+
+	var sig signals
+	if trackPos {
+		sig = s.prescanWithPos(text, patHit, work.patPos[:s.patterns], work.patOver[:s.patterns], work.tokenRuns[:0])
+	} else {
+		sig = s.prescan(text, patHit, work.tokenRuns[:0])
+	}
 	work.tokenRuns = sig.tokenRuns
 
 	spans := work.spans[:0]
-	spans = detectPII(text, &sig, spans)
-	spans = s.detectSecrets(text, &sig, patHit, spans)
+	if skip&SkipAllPII != SkipAllPII {
+		spans = detectPII(text, &sig, skip, spans)
+	}
+	if skip&SkipKeys == 0 {
+		spans = s.detectSecrets(text, &sig, patHit, trackPos, work, spans)
+	}
 	work.spans = spans
 	use(spans)
 }
@@ -296,7 +359,7 @@ func (s *Scanner) Redact(text string) Result {
 		return Result{Redacted: text}
 	}
 	var merged []span
-	s.detect(text, func(spans []span) {
+	s.detect(text, 0, func(spans []span) {
 		merged = append(merged, mergeSpans(spans)...)
 	})
 	if len(merged) == 0 {
@@ -322,6 +385,8 @@ func (s *Scanner) Redact(text string) Result {
 // necessary condition of the detector it gates, so skipping is loss-free.
 func (s *Scanner) prescan(text string, patHit []bool, tokenRuns []span) signals {
 	sig := signals{tokenRuns: tokenRuns}
+	class := &s.matcher.class
+	stride := s.matcher.stride
 	next := s.matcher.next
 	emit := s.matcher.emit
 	state := int32(0)
@@ -329,9 +394,9 @@ func (s *Scanner) prescan(text string, patHit []bool, tokenRuns []span) signals 
 
 	for i := 0; i < len(text); i++ {
 		c := text[i]
-		class := byteClass[c]
+		bc := byteClass[c]
 
-		if class&1 != 0 {
+		if bc&1 != 0 {
 			digitRun++
 			if digitRun > sig.maxDigitRun {
 				sig.maxDigitRun = digitRun
@@ -361,7 +426,7 @@ func (s *Scanner) prescan(text string, patHit []bool, tokenRuns []span) signals 
 			digitRun = 0
 		}
 
-		if class&2 != 0 {
+		if bc&2 != 0 {
 			tokenRun++
 		} else {
 			if tokenRun >= 20 {
@@ -370,14 +435,91 @@ func (s *Scanner) prescan(text string, patHit []bool, tokenRuns []span) signals 
 			tokenRun = 0
 		}
 
-		folded := c
-		if folded >= 'A' && folded <= 'Z' {
-			folded += 'a' - 'A'
-		}
-		state = next[int(state)<<8|int(folded)]
+		state = next[int(state)*stride+int(class[c])]
 		if hits := emit[state]; len(hits) != 0 {
 			for _, id := range hits {
 				patHit[id] = true
+			}
+		}
+	}
+	if tokenRun >= 20 {
+		sig.tokenRuns = append(sig.tokenRuns, span{start: len(text) - tokenRun, end: len(text)})
+	}
+
+	if sig.hasAssign {
+		for _, id := range s.contextIDs {
+			if patHit[id] {
+				sig.hasContext = true
+				break
+			}
+		}
+	}
+	return sig
+}
+
+// prescanWithPos extends prescan by recording up to maxTrackedPositions end
+// offsets per pattern id so large-text rules can scan merged windows around
+// keyword hits instead of full megabyte payloads.
+func (s *Scanner) prescanWithPos(text string, patHit []bool, patPos [][]int, patOver []bool, tokenRuns []span) signals {
+	sig := signals{tokenRuns: tokenRuns}
+	class := &s.matcher.class
+	stride := s.matcher.stride
+	next := s.matcher.next
+	emit := s.matcher.emit
+	state := int32(0)
+	digitRun, tokenRun, dottedGroups := 0, 0, 0
+
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		bc := byteClass[c]
+
+		if bc&1 != 0 {
+			digitRun++
+			if digitRun > sig.maxDigitRun {
+				sig.maxDigitRun = digitRun
+			}
+			if dottedGroups >= 3 {
+				sig.hasIPv4 = true
+			}
+		} else {
+			if c == '.' {
+				if digitRun > 0 {
+					dottedGroups++
+				} else {
+					dottedGroups = 0
+				}
+			} else {
+				dottedGroups = 0
+				switch {
+				case c == '@':
+					sig.hasAt = true
+				case c == ':' || c == '=' || c >= 0x80:
+					sig.hasAssign = true
+				}
+			}
+			digitRun = 0
+		}
+
+		if bc&2 != 0 {
+			tokenRun++
+		} else {
+			if tokenRun >= 20 {
+				sig.tokenRuns = append(sig.tokenRuns, span{start: i - tokenRun, end: i})
+			}
+			tokenRun = 0
+		}
+
+		state = next[int(state)*stride+int(class[c])]
+		if hits := emit[state]; len(hits) != 0 {
+			for _, id := range hits {
+				patHit[id] = true
+				if !patOver[id] {
+					if len(patPos[id]) < maxTrackedPositions {
+						patPos[id] = append(patPos[id], i)
+					} else {
+						patOver[id] = true
+					}
+				}
 			}
 		}
 	}
@@ -409,42 +551,17 @@ func (s *Scanner) ruleApplies(index int, patHit []bool) bool {
 	return false
 }
 
-func (s *Scanner) detectSecrets(text string, sig *signals, patHit []bool, spans []span) []span {
+func (s *Scanner) detectSecrets(text string, sig *signals, patHit []bool, trackPos bool, work *scratch, spans []span) []span {
 	for i := range s.rules {
 		if !s.ruleApplies(i, patHit) {
 			continue
 		}
 		rule := &s.rules[i]
-		for _, m := range rule.Re.FindAllStringSubmatchIndex(text, -1) {
-			start, end := m[0], m[1]
-			if g := rule.SecretGroup; g > 0 && 2*g+1 < len(m) && m[2*g] >= 0 {
-				start, end = m[2*g], m[2*g+1]
-			}
-			if start < 0 || start >= end {
-				continue
-			}
-			if rule.Entropy > 0 && shannonEntropy(text[start:end]) < rule.Entropy {
-				continue
-			}
-			candidate := text[start:end]
-			if looksLikeURLMatch(candidate) ||
-				isTemplateVar(candidate) || isHexHash(candidate) || isUUID(candidate) ||
-				isBusinessIDAssignment(candidate) ||
-				isLikelyPlaceholder(candidate) || hasJSONNoise(candidate) {
-				continue
-			}
-			valueStart, valueEnd := start, end
-			if rule.SecretGroup == 0 {
-				for g := 1; 2*g+1 < len(m); g++ {
-					if m[2*g] >= 0 && m[2*g] < m[2*g+1] {
-						valueStart, valueEnd = m[2*g], m[2*g+1]
-						break
-					}
-				}
-			}
-			spans = append(spans, span{start: start, end: end, label: "[密钥]", source: SourceRule,
-				valueStart: valueStart, valueEnd: valueEnd, minEntropy: rule.Entropy, rule: rule.ID, ruleIdx: i})
+		if trackPos && rule.windowable {
+			spans = s.scanRuleLarge(text, i, rule, work, spans)
+			continue
 		}
+		spans = appendRuleMatches(text, 0, len(text), i, rule, spans)
 	}
 
 	if sig.hasContext {
@@ -468,7 +585,7 @@ func (s *Scanner) detectSecrets(text string, sig *signals, patHit []bool, spans 
 		start, end := run.start, run.end
 		candidate := text[start:end]
 
-		strong := hasStrongSecretContext(text, start, end)
+		hasCtx, strong := secretContextStrength(text, start, end)
 		if !strong && isOnPathOrURLBoundary(text, start, end) {
 			continue
 		}
@@ -476,12 +593,171 @@ func (s *Scanner) detectSecrets(text string, sig *signals, patHit []bool, spans 
 			continue
 		}
 		threshold := entropyMin
-		if !hasSecretContext(text, start, end) {
+		if !hasCtx {
 			threshold = entropyMinStrict
 		}
 		if shannonEntropy(candidate) >= threshold {
 			spans = append(spans, span{start: start, end: end, label: "[密钥]", source: SourceEntropy})
 		}
+	}
+	return spans
+}
+
+// scanRuleLarge runs a windowable rule on a large text over merged windows
+// around sparse AC keyword hits, falling back to a full-text scan when keyword
+// hits are dense.
+func (s *Scanner) scanRuleLarge(text string, ruleIdx int, rule *Rule, work *scratch, spans []span) []span {
+	kwIDs := s.ruleKeywordIDs[ruleIdx]
+	overflow := false
+	for _, id := range kwIDs {
+		if work.patOver[id] {
+			overflow = true
+			break
+		}
+	}
+	if !overflow {
+		windows := work.windows[:0]
+		for _, id := range kwIDs {
+			for _, pos := range work.patPos[id] {
+				lo, hi := expandWindow(text, pos)
+				windows = append(windows, textWindow{lo: lo, hi: hi})
+			}
+		}
+		if len(windows) == 0 {
+			return spans
+		}
+		windows = mergeWindows(windows)
+		work.windows = windows
+		total := 0
+		for _, w := range windows {
+			total += w.hi - w.lo
+		}
+		if total*2 < len(text) {
+			for _, w := range windows {
+				spans = appendRuleMatches(text, w.lo, w.hi, ruleIdx, rule, spans)
+			}
+			return spans
+		}
+	}
+	return appendRuleMatches(text, 0, len(text), ruleIdx, rule, spans)
+}
+
+func isWindowSafeDelim(c byte) bool {
+	return c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == ',' || c == ';' || c == '"' || c == '\'' || c == '{' || c == '}' || c == '[' || c == ']'
+}
+
+// expandWindow computes a safe sub-slice [lo, hi) around an AC keyword end
+// offset pos, preferring newline boundaries so word boundaries and trailing
+// delimiters behave identically to a full-text scan.
+func expandWindow(text string, pos int) (int, int) {
+	lo := pos - windowPadBefore
+	if lo <= 0 {
+		lo = 0
+	} else {
+		snapMin := lo - windowSnapLimit
+		if snapMin < 0 {
+			snapMin = 0
+		}
+		if nl := strings.LastIndexByte(text[snapMin:lo], '\n'); nl >= 0 {
+			lo = snapMin + nl + 1
+		} else {
+			for lo > 0 && !isWindowSafeDelim(text[lo-1]) {
+				lo--
+			}
+		}
+	}
+	hi := pos + windowPadAfter
+	if hi >= len(text) {
+		hi = len(text)
+	} else {
+		snapMax := hi + windowSnapLimit
+		if snapMax > len(text) {
+			snapMax = len(text)
+		}
+		if nl := strings.IndexByte(text[hi:snapMax], '\n'); nl >= 0 {
+			hi = hi + nl + 1
+		} else {
+			for hi < len(text) && !isWindowSafeDelim(text[hi-1]) {
+				hi++
+			}
+		}
+	}
+	return lo, hi
+}
+
+func mergeWindows(windows []textWindow) []textWindow {
+	if len(windows) <= 1 {
+		return windows
+	}
+	sort.Slice(windows, func(i, j int) bool {
+		return windows[i].lo < windows[j].lo
+	})
+	out := windows[:1]
+	for _, w := range windows[1:] {
+		last := &out[len(out)-1]
+		if w.lo <= last.hi {
+			if w.hi > last.hi {
+				last.hi = w.hi
+			}
+		} else {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func appendRuleMatches(text string, base, limit, ruleIdx int, rule *Rule, spans []span) []span {
+	chunk := text[base:limit]
+	if !rule.hasSubexp {
+		for _, m := range rule.Re.FindAllStringIndex(chunk, -1) {
+			start, end := base+m[0], base+m[1]
+			if start < 0 || start >= end {
+				continue
+			}
+			if rule.Entropy > 0 && shannonEntropy(text[start:end]) < rule.Entropy {
+				continue
+			}
+			candidate := text[start:end]
+			if looksLikeURLMatch(candidate) ||
+				isTemplateVar(candidate) || isHexHash(candidate) || isUUID(candidate) ||
+				isBusinessIDAssignment(candidate) ||
+				isLikelyPlaceholder(candidate) || hasJSONNoise(candidate) {
+				continue
+			}
+			spans = append(spans, span{start: start, end: end, label: "[密钥]", source: SourceRule,
+				valueStart: start, valueEnd: end, minEntropy: rule.Entropy, rule: rule.ID, ruleIdx: ruleIdx})
+		}
+		return spans
+	}
+	for _, m := range rule.Re.FindAllStringSubmatchIndex(chunk, -1) {
+		start, end := base+m[0], base+m[1]
+		if g := rule.SecretGroup; g > 0 && 2*g+1 < len(m) && m[2*g] >= 0 {
+			start, end = base+m[2*g], base+m[2*g+1]
+		}
+		if start < 0 || start >= end {
+			continue
+		}
+		if rule.Entropy > 0 && shannonEntropy(text[start:end]) < rule.Entropy {
+			continue
+		}
+		candidate := text[start:end]
+		if looksLikeURLMatch(candidate) ||
+			isTemplateVar(candidate) || isHexHash(candidate) || isUUID(candidate) ||
+			isBusinessIDAssignment(candidate) ||
+			isLikelyPlaceholder(candidate) || hasJSONNoise(candidate) {
+			continue
+		}
+		valueStart, valueEnd := start, end
+		if rule.SecretGroup == 0 && !rule.keepFullValue {
+			for g := 1; 2*g+1 < len(m); g++ {
+				if m[2*g] >= 0 && m[2*g] < m[2*g+1] {
+					valueStart, valueEnd = base+m[2*g], base+m[2*g+1]
+					break
+				}
+			}
+		}
+		spans = append(spans, span{start: start, end: end, label: "[密钥]", source: SourceRule,
+			valueStart: valueStart, valueEnd: valueEnd, minEntropy: rule.Entropy, rule: rule.ID, ruleIdx: ruleIdx})
 	}
 	return spans
 }

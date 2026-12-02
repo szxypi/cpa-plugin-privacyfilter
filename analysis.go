@@ -62,15 +62,47 @@ func (az *analyzer) isUserAllowlisted(value string) bool {
 	return false
 }
 
+func skipMaskFor(skipTypes map[string]bool) scan.SkipMask {
+	if len(skipTypes) == 0 {
+		return 0
+	}
+	var mask scan.SkipMask
+	if skipTypes[typeKey] {
+		mask |= scan.SkipKeys
+	}
+	if skipTypes[typeEmail] {
+		mask |= scan.SkipEmail
+	}
+	if skipTypes[typePhone] {
+		mask |= scan.SkipPhone
+	}
+	if skipTypes[typeIDCard] {
+		mask |= scan.SkipIDCard
+	}
+	if skipTypes[typeIP] {
+		mask |= scan.SkipIP
+	}
+	if skipTypes[typeCard] {
+		mask |= scan.SkipCard
+	}
+	return mask
+}
+
 func (az *analyzer) analyze(text string) textAnalysis {
 	out := textAnalysis{placeholders: findIntervals(az.format, text)}
-	raw := az.scanner.Detect(text)
+	raw := az.scanner.DetectFiltered(text, skipMaskFor(az.skipTypes))
 	extra := detectExtra(text, az.skipTypes)
 	if len(raw) == 0 && len(extra) == 0 {
 		return out
 	}
 	kept := make([]scan.Span, 0, len(raw)+len(extra))
 	for _, sp := range raw {
+		// hashicorp-tf-password is path-scoped to *.tf/*.hcl upstream; without
+		// file paths its low-entropy quoted-string regex produces heavy FPs and
+		// swallows JSON quotes.
+		if sp.Source == scan.SourceRule && sp.Rule == "hashicorp-tf-password" {
+			continue
+		}
 		orig := sp
 		var ok bool
 		if sp.Start, sp.End, ok = narrowValue(text, sp); !ok {
@@ -149,6 +181,28 @@ var (
 	reTrailingParam = regexp.MustCompile(`[&;][A-Za-z_][A-Za-z0-9_.-]*=`)
 )
 
+func stripMatchingQuotes(text string, start, end int) (int, int) {
+	if end-start >= 2 {
+		first, last := text[start], text[end-1]
+		if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+			return start + 1, end - 1
+		}
+	}
+	return start, end
+}
+
+func isHex40(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // narrowValue shrinks a detection to the value a placeholder should stand for.
 // Upstream matches often include the key name ("GITHUB_TOKEN=ghp_...",
 // "token: abc123"); with an irreversible label that did not matter, but a
@@ -158,9 +212,19 @@ func narrowValue(text string, sp scan.Span) (start, end int, ok bool) {
 	start, end = sp.ValueStart, sp.ValueEnd
 	switch sp.Source {
 	case scan.SourceContext:
-		end = trimContextValue(text, start, end)
+		start, end = trimContextValue(text, start, end)
 		return start, end, end-start >= 4 && !looksLikeCode(text[start:end])
 	case scan.SourceRule:
+		start, end = stripMatchingQuotes(text, start, end)
+		if start >= end {
+			return start, end, false
+		}
+		if sp.Rule == "sourcegraph-access-token" {
+			val := text[start:end]
+			if !strings.HasPrefix(strings.ToLower(val), "sgp_") && isHex40(val) {
+				return start, end, false
+			}
+		}
 		if start != sp.Start || end != sp.End {
 			value := text[start:end]
 			if sp.MinEntropy > 0 && scan.Entropy(value) < sp.MinEntropy {
@@ -192,26 +256,42 @@ func narrowAssignment(text string, start, end int, recheck bool) (int, int, bool
 		return start, end, true
 	}
 	value := text[start+eq+1 : end]
-	if len(value) < 8 || value[0] == '=' {
+	if len(value) == 0 || value[0] == '=' {
 		return start, end, true
 	}
 	if recheck && (len(value) < 12 || scan.Entropy(value) < 3.0) {
 		return start, end, false
 	}
+	if len(value) < 8 {
+		return start, end, true
+	}
 	return start + eq + 1, end, true
 }
 
 // trimContextValue drops trailing query/connection parameters
-// ("password=secret&sslmode=require" -> "secret") and closing punctuation the
-// sentence detector swallows ("token: abc123)," -> "abc123").
-func trimContextValue(text string, start, end int) int {
+// ("password=secret&sslmode=require" -> "secret"), matching enclosing
+// parentheses/brackets ("token=(secret)" -> "secret"), and trailing closing
+// punctuation ("token: abc123)," -> "abc123").
+func trimContextValue(text string, start, end int) (int, int) {
 	if loc := reTrailingParam.FindStringIndex(text[start:end]); loc != nil && loc[0] > 0 {
 		end = start + loc[0]
+	}
+	for end > start && strings.IndexByte(",`", text[end-1]) >= 0 {
+		end--
+	}
+	for end > start+1 {
+		first, last := text[start], text[end-1]
+		if (first == '(' && last == ')') || (first == '[' && last == ']') {
+			start++
+			end--
+			continue
+		}
+		break
 	}
 	for end > start && strings.IndexByte(",)]}>`", text[end-1]) >= 0 {
 		end--
 	}
-	return end
+	return start, end
 }
 
 // analysisCache memoises analyses by content hash. Coding agents replay the
@@ -246,8 +326,13 @@ func newAnalysisCache(maxEntries int, maxBytes int64) *analysisCache {
 }
 
 func (c *analysisCache) get(az *analyzer, text string) textAnalysis {
+	res, _ := c.getWithHit(az, text)
+	return res
+}
+
+func (c *analysisCache) getWithHit(az *analyzer, text string) (textAnalysis, bool) {
 	if c == nil || text == "" {
-		return az.analyze(text)
+		return az.analyze(text), false
 	}
 	// sha256 neither retains nor mutates its input, so hash the string in place.
 	key := sha256.Sum256(unsafe.Slice(unsafe.StringData(text), len(text)))
@@ -257,7 +342,7 @@ func (c *analysisCache) get(az *analyzer, text string) textAnalysis {
 		c.hits++
 		result := element.Value.(*analysisEntry).analysis
 		c.mu.Unlock()
-		return result
+		return result, true
 	}
 	c.misses++
 	c.mu.Unlock()
@@ -268,7 +353,7 @@ func (c *analysisCache) get(az *analyzer, text string) textAnalysis {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.entries[key]; ok {
-		return result
+		return result, false
 	}
 	c.entries[key] = c.order.PushFront(entry)
 	c.bytes += int64(entry.size)
@@ -277,7 +362,7 @@ func (c *analysisCache) get(az *analyzer, text string) textAnalysis {
 		delete(c.entries, evicted.key)
 		c.bytes -= int64(evicted.size)
 	}
-	return result
+	return result, false
 }
 
 func (c *analysisCache) stats() (hits, misses uint64) {

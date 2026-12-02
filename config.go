@@ -238,6 +238,9 @@ func (cfg *privacyFilterConfig) resolveGitleaksPath(pluginDir string) (path stri
 func (cfg *privacyFilterConfig) shouldSkip(model, requestedModel, format string) bool {
 	for _, m := range cfg.SkipModels {
 		trimmed := strings.TrimSpace(m)
+		if trimmed == "" {
+			continue
+		}
 		if strings.EqualFold(trimmed, model) || strings.EqualFold(trimmed, requestedModel) {
 			return true
 		}
@@ -252,7 +255,11 @@ func (cfg *privacyFilterConfig) shouldSkip(model, requestedModel, format string)
 		}
 	}
 	for _, f := range cfg.SkipFormats {
-		if strings.EqualFold(strings.TrimSpace(f), format) {
+		trimmed := strings.TrimSpace(f)
+		if trimmed == "" {
+			continue
+		}
+		if strings.EqualFold(trimmed, format) {
 			return true
 		}
 	}

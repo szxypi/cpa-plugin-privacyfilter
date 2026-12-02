@@ -11,6 +11,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
+	"github.com/tidwall/gjson"
 )
 
 type privacyFilterPlugin struct {
@@ -59,6 +60,10 @@ func (p *privacyFilterPlugin) interceptRequest(req pluginapi.RequestInterceptReq
 	if len(body) == 0 {
 		return resp, nil
 	}
+	// Every non-terminated request gets a state, even an untouched or skipped
+	// one, so the response hooks can tell "nothing to restore" from "never saw
+	// this request".
+	st := &requestState{created: time.Now(), model: req.Model}
 	// Fail closed. The host ignores an error from a request hook and forwards
 	// the original body, so a scan failure must be reported as Terminate, which
 	// is the only result that stops the request. This defer covers the code
@@ -69,11 +74,10 @@ func (p *privacyFilterPlugin) interceptRequest(req pluginapi.RequestInterceptReq
 			logRecoveredPanic(hookRequestRedact, noField, string(body), recovered)
 			resp, err = terminateRequest(), nil
 		}
+		if !resp.Terminate {
+			p.states.put(req.RequestID, st)
+		}
 	}()
-	// Every request gets a state, even an untouched one, so the response
-	// hooks can tell "nothing to restore" from "never saw this request".
-	st := &requestState{created: time.Now(), model: req.Model}
-	defer p.states.put(req.RequestID, st)
 
 	if p.cfg.shouldSkip(req.Model, req.RequestedModel, req.SourceFormat) {
 		return resp, nil
@@ -85,8 +89,8 @@ func (p *privacyFilterPlugin) interceptRequest(req pluginapi.RequestInterceptReq
 
 	modified, stats, values := p.redactRequestBody(body)
 	if stats.failed {
-		// A field scan panicked. forEachField recovered it, so the body may be
-		// half-processed; refuse the request instead of forwarding it.
+		// A field scan panicked or splice validation failed; refuse the request
+		// instead of forwarding a half-processed or unredacted body.
 		return terminateRequest(), nil
 	}
 	if len(values) > 0 && p.cfg.restoreResponses() {
@@ -119,7 +123,7 @@ type redactStats struct {
 	elapsed     time.Duration
 	cacheHits   uint64
 	cacheMisses uint64
-	// failed reports that a field scan panicked and was recovered. The caller
+	// failed reports that a field scan panicked or splice failed. The caller
 	// must not forward the body.
 	failed bool
 }
@@ -127,10 +131,16 @@ type redactStats struct {
 type fieldResult struct {
 	text     string
 	changed  bool
+	failed   bool
 	entities int
 	literals int
 	values   map[string]string
 	types    map[string]int
+}
+
+type parsedJSONField struct {
+	refs     []innerJSONRef
+	analyses []textAnalysis
 }
 
 // redactRequestBody replaces sensitive values in every model-visible text
@@ -138,15 +148,25 @@ type fieldResult struct {
 // placeholder -> value table of everything the rewritten body references.
 func (p *privacyFilterPlugin) redactRequestBody(body []byte) (_ []byte, stats redactStats, _ map[string]string) {
 	started := time.Now()
-	hitsBefore, missesBefore := p.cache.stats()
+	var reqCacheHits, reqCacheMisses atomic.Uint64
 	defer func() {
-		hitsAfter, missesAfter := p.cache.stats()
-		stats.cacheHits = hitsAfter - hitsBefore
-		stats.cacheMisses = missesAfter - missesBefore
+		stats.cacheHits = reqCacheHits.Load()
+		stats.cacheMisses = reqCacheMisses.Load()
 	}()
+	analyzeText := func(text string) textAnalysis {
+		res, hit := p.cache.getWithHit(p.analyzer, text)
+		if p.cache != nil && text != "" {
+			if hit {
+				reqCacheHits.Add(1)
+			} else {
+				reqCacheMisses.Add(1)
+			}
+		}
+		return res
+	}
 
 	values := p.existingPlaceholders(body)
-	refs := collectTexts(body, walkOptions{ScanToolInput: p.cfg.scanToolInput()})
+	refs, root := collectTextsWithRoot(body, walkOptions{ScanToolInput: p.cfg.scanToolInput()})
 	if len(refs) == 0 && !p.vault.hasLiterals() {
 		stats.elapsed = time.Since(started)
 		return nil, stats, values
@@ -161,9 +181,23 @@ func (p *privacyFilterPlugin) redactRequestBody(body []byte) (_ []byte, stats re
 	// Phase 1 detects and registers every value, so phase 2's literal pass
 	// catches a value detected in one field wherever it reappears in another.
 	analyses := make([]textAnalysis, len(refs))
+	parsedJSON := make([]*parsedJSONField, len(refs))
 	if p.forEachField(len(refs), stats.scanned, fieldText, func(i int) {
 		testPanic(stageScanField)
-		analyses[i] = p.cache.get(p.analyzer, refs[i].value)
+		if refs[i].jsonText && gjson.Valid(refs[i].value) {
+			inners := collectInnerJSON(refs[i].value)
+			innerAnalyses := make([]textAnalysis, len(inners))
+			for j, ir := range inners {
+				a := p.analyzeInnerJSON(ir, analyzeText)
+				innerAnalyses[j] = a
+				for _, s := range a.secrets {
+					p.vault.put(ir.value[s.start:s.end], s.typ)
+				}
+			}
+			parsedJSON[i] = &parsedJSONField{refs: inners, analyses: innerAnalyses}
+			return
+		}
+		analyses[i] = analyzeText(refs[i].value)
 		text := refs[i].value
 		for _, s := range analyses[i].secrets {
 			p.vault.put(text[s.start:s.end], s.typ)
@@ -174,20 +208,38 @@ func (p *privacyFilterPlugin) redactRequestBody(body []byte) (_ []byte, stats re
 		return nil, stats, nil
 	}
 
+	phase2Bytes := stats.scanned
 	if p.vault.hasLiterals() {
 		seen := make(map[int]struct{}, len(refs))
 		for i := range refs {
 			seen[refs[i].index] = struct{}{}
 		}
-		for _, ref := range remainingStrings(body, seen, p.vault.minLiteral) {
+		for _, ref := range remainingStrings(root, seen, p.vault.minLiteralBytes()) {
 			refs = append(refs, ref)
-			analyses = append(analyses, textAnalysis{placeholders: findIntervals(p.format, ref.value)})
+			phase2Bytes += len(ref.value)
+			if ref.jsonText && gjson.Valid(ref.value) {
+				inners := collectInnerJSON(ref.value)
+				innerAnalyses := make([]textAnalysis, len(inners))
+				for j, ir := range inners {
+					innerAnalyses[j] = textAnalysis{placeholders: findIntervals(p.format, ir.value)}
+				}
+				analyses = append(analyses, textAnalysis{})
+				parsedJSON = append(parsedJSON, &parsedJSONField{refs: inners, analyses: innerAnalyses})
+			} else {
+				analyses = append(analyses, textAnalysis{placeholders: findIntervals(p.format, ref.value)})
+				parsedJSON = append(parsedJSON, nil)
+			}
 		}
+		stats.fields = len(refs)
 	}
 	results := make([]fieldResult, len(refs))
-	if p.forEachField(len(refs), stats.scanned, fieldText, func(i int) {
+	if p.forEachField(len(refs), phase2Bytes, fieldText, func(i int) {
 		testPanic(stageRewriteField)
-		results[i] = p.rewriteField(refs[i].value, analyses[i], refs[i].jsonText)
+		if parsedJSON[i] != nil {
+			results[i] = p.rewriteJSONTextField(refs[i].value, parsedJSON[i])
+			return
+		}
+		results[i] = p.rewritePlainField(refs[i].value, analyses[i])
 	}) {
 		stats.failed = true
 		stats.elapsed = time.Since(started)
@@ -197,6 +249,11 @@ func (p *privacyFilterPlugin) redactRequestBody(body []byte) (_ []byte, stats re
 	edits := make([]edit, 0, 8)
 	for i := range results {
 		result := &results[i]
+		if result.failed {
+			stats.failed = true
+			stats.elapsed = time.Since(started)
+			return nil, stats, nil
+		}
 		if !result.changed {
 			continue
 		}
@@ -229,10 +286,53 @@ func (p *privacyFilterPlugin) redactRequestBody(body []byte) (_ []byte, stats re
 	out := spliceBody(body, edits)
 	stats.elapsed = time.Since(started)
 	if out == nil {
-		log.Warnf("privacyfilter: refused to rewrite a body with overlapping edits (%d fields)", len(edits))
+		log.Errorf("privacyfilter: refused to rewrite a body with overlapping edits (%d fields)", len(edits))
+		stats.failed = true
 		return nil, stats, nil
 	}
 	return out, stats, values
+}
+
+func isSecretLikeJSONKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	lower := strings.ToLower(key)
+	for _, kw := range []string{"pass", "pwd", "secret", "key", "token", "auth", "cred", "sig", "bearer", "密码", "口令", "密钥"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// analyzeInnerJSON analyzes one unescaped primitive inside a jsonText field.
+// When a secret-named object property's scalar value has no standalone
+// detection, a synthetic "key: value" probe preserves key-name context
+// without caching raw escaped JSON or double-scanning ordinary arguments.
+func (p *privacyFilterPlugin) analyzeInnerJSON(ir innerJSONRef, analyzeText func(string) textAnalysis) textAnalysis {
+	a := analyzeText(ir.value)
+	if isSecretLikeJSONKey(ir.key) && !ir.isNumber && len(a.secrets) == 0 && len(ir.value) <= 512 && !strings.ContainsAny(ir.value, "\r\n") {
+		prefixLen := len(ir.key) + 2
+		probe := ir.key + ": " + ir.value
+		pa := analyzeText(probe)
+		if len(pa.secrets) > 0 {
+			var shifted []secretSpan
+			for _, s := range pa.secrets {
+				if s.start >= prefixLen && s.end <= len(probe) {
+					shifted = append(shifted, secretSpan{
+						start: s.start - prefixLen,
+						end:   s.end - prefixLen,
+						typ:   s.typ,
+					})
+				}
+			}
+			if len(shifted) > 0 {
+				a.secrets = shifted
+			}
+		}
+	}
+	return a
 }
 
 // existingPlaceholders resolves placeholders a body already carries, e.g. inside
@@ -241,11 +341,12 @@ func (p *privacyFilterPlugin) redactRequestBody(body []byte) (_ []byte, stats re
 // is treated as its owner. The vault is not partitioned per client, so a CPA
 // shared between mutually untrusted users must not rely on this for isolation.
 func (p *privacyFilterPlugin) existingPlaceholders(body []byte) map[string]string {
-	if !p.format.mayContainBytes(body) {
+	locs := p.format.findBytes(body)
+	if len(locs) == 0 {
 		return nil
 	}
 	var values map[string]string
-	for _, loc := range p.format.re.FindAllIndex(body, -1) {
+	for _, loc := range locs {
 		placeholder := canonicalPlaceholder(string(body[loc[0]:loc[1]]))
 		if value, ok := p.vault.lookup(placeholder); ok {
 			if values == nil {
@@ -257,7 +358,57 @@ func (p *privacyFilterPlugin) existingPlaceholders(body []byte) map[string]strin
 	return values
 }
 
-func (p *privacyFilterPlugin) rewriteField(text string, analysis textAnalysis, jsonText bool) fieldResult {
+// rewriteJSONTextField rewrites each changed inner JSON string or numeric
+// primitive and splices the JSON-encoded replacements back into text.
+func (p *privacyFilterPlugin) rewriteJSONTextField(text string, parsed *parsedJSONField) fieldResult {
+	result := fieldResult{text: text}
+	if len(parsed.refs) == 0 {
+		return result
+	}
+	var edits []edit
+	for i, ir := range parsed.refs {
+		sub := p.rewritePlainField(ir.value, parsed.analyses[i])
+		if !sub.changed {
+			continue
+		}
+		result.entities += sub.entities
+		result.literals += sub.literals
+		for typ, n := range sub.types {
+			if result.types == nil {
+				result.types = make(map[string]int, 2)
+			}
+			result.types[typ] += n
+		}
+		if result.values == nil {
+			result.values = make(map[string]string, len(sub.values))
+		}
+		for ph, val := range sub.values {
+			result.values[ph] = val
+		}
+		// Both string values and replaced bare numbers are encoded as JSON
+		// strings so the embedded arguments document stays valid JSON.
+		edits = append(edits, edit{
+			index:       ir.index,
+			rawLen:      len(ir.raw),
+			replacement: appendJSONString(make([]byte, 0, len(sub.text)+8), sub.text),
+		})
+	}
+	if len(edits) == 0 {
+		return result
+	}
+	sort.Slice(edits, func(i, j int) bool { return edits[i].index < edits[j].index })
+	out := spliceBody([]byte(text), edits)
+	if out == nil {
+		log.Errorf("privacyfilter: refused to rewrite embedded JSON with overlapping edits (%d values)", len(edits))
+		result.failed = true
+		return result
+	}
+	result.text = string(out)
+	result.changed = true
+	return result
+}
+
+func (p *privacyFilterPlugin) rewritePlainField(text string, analysis textAnalysis) fieldResult {
 	result := fieldResult{text: text}
 	var reps []literalMatch
 	var skip []interval
@@ -266,7 +417,8 @@ func (p *privacyFilterPlugin) rewriteField(text string, analysis textAnalysis, j
 		skip = make([]interval, 0, len(analysis.secrets)+len(analysis.placeholders))
 		result.types = make(map[string]int, 2)
 		for _, s := range analysis.secrets {
-			reps = append(reps, literalMatch{start: s.start, end: s.end, placeholder: p.vault.put(text[s.start:s.end], s.typ)})
+			ph, stored := p.vault.putEntry(text[s.start:s.end], s.typ)
+			reps = append(reps, literalMatch{start: s.start, end: s.end, placeholder: ph, value: stored})
 			skip = append(skip, interval{s.start, s.end})
 			result.types[s.typ]++
 		}
@@ -295,40 +447,14 @@ func (p *privacyFilterPlugin) rewriteField(text string, analysis textAnalysis, j
 			continue // defensive: literal matches never overlap secrets
 		}
 		b.WriteString(text[prev:r.start])
-		if jsonText && bareJSONNumber(text, r.start, r.end) {
-			// A bare number swapped for a placeholder would break the
-			// arguments JSON; a string keeps it parseable.
-			b.WriteByte('"')
-			b.WriteString(r.placeholder)
-			b.WriteByte('"')
-		} else {
-			b.WriteString(r.placeholder)
-		}
-		result.values[r.placeholder] = text[r.start:r.end]
+		b.WriteString(r.placeholder)
+		result.values[r.placeholder] = r.value
 		prev = r.end
 	}
 	b.WriteString(text[prev:])
 	result.text = b.String()
 	result.changed = true
 	return result
-}
-
-// bareJSONNumber reports whether text[start:end] is a digit run that stands
-// alone as a JSON value: after ':' '[' or ',' and before ',' '}' ']' or space.
-func bareJSONNumber(text string, start, end int) bool {
-	for i := start; i < end; i++ {
-		if !isDigit(text[i]) {
-			return false
-		}
-	}
-	i := start - 1
-	for i >= 0 && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r') {
-		i--
-	}
-	if i < 0 || (text[i] != ':' && text[i] != '[' && text[i] != ',') {
-		return false
-	}
-	return end == len(text) || strings.IndexByte(",}] \t\r\n", text[end]) >= 0
 }
 
 // parallelScanThreshold is the amount of text below which the goroutine

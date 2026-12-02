@@ -171,12 +171,16 @@ func containsFoldASCII(s, lowerSub string) bool {
 }
 
 func containsFoldBytesASCII(b []byte, lowerSub string) bool {
+	return indexFoldBytesASCII(b, lowerSub) >= 0
+}
+
+func indexFoldBytesASCII(b []byte, lowerSub string) int {
 	n := len(lowerSub)
 	if n == 0 {
-		return true
+		return 0
 	}
 	if len(b) < n {
-		return false
+		return -1
 	}
 	first := lowerSub[0]
 	limit := len(b) - n
@@ -200,10 +204,55 @@ func containsFoldBytesASCII(b []byte, lowerSub string) bool {
 			}
 		}
 		if match {
-			return true
+			return i
 		}
 	}
-	return false
+	return -1
+}
+
+// findBytes returns the [start, end) offsets of every placeholder-shaped
+// substring in b by probing only around marker occurrences.
+func (f *placeholderFormat) findBytes(b []byte) [][]int {
+	if len(b) < len(f.marker) {
+		return nil
+	}
+	var out [][]int
+	if f.style == styleUUID {
+		pos, lastEnd := 0, 0
+		for pos < len(b) {
+			rel := indexFoldBytesASCII(b[pos:], f.marker)
+			if rel < 0 {
+				break
+			}
+			hit := pos + rel
+			start := hit - 13
+			end := start + 36
+			if start >= lastEnd && end <= len(b) && f.re.Match(b[start:end]) {
+				out = append(out, []int{start, end})
+				lastEnd = end
+				pos = end
+				continue
+			}
+			pos = hit + 1
+		}
+		return out
+	}
+	pos := 0
+	for pos < len(b) {
+		rel := indexFoldBytesASCII(b[pos:], f.marker)
+		if rel < 0 {
+			break
+		}
+		start := pos + rel
+		end := min(len(b), start+f.maxLen)
+		if loc := f.re.FindIndex(b[start:end]); loc != nil && loc[0] == 0 {
+			out = append(out, []int{start, start + loc[1]})
+			pos = start + loc[1]
+			continue
+		}
+		pos = start + 1
+	}
+	return out
 }
 
 func canonicalPlaceholder(s string) string {

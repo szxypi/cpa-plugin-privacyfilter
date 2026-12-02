@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.5.1
+
+### Added
+
+- Dedicated Aho-Corasick-gated detectors for Slack webhooks, Microsoft Teams webhooks, Sidekiq sensitive URLs,
+  `curl -H`/`-u` credentials (including commands where the URL or `-d` JSON payload precedes the flag), JSON/YAML
+  quoted-key secrets, and prefixed tokens (`AIza`, `dapi`, `LTAI`, `hvs.`, `ATATT3`) with clean punctuation boundaries.
+- OpenAI Responses streaming delta buffering for `response.mcp_call_arguments.delta` and
+  `response.code_interpreter_call_code.delta`.
+- Support for singular `[rules.allowlist]` sections in custom `gitleaks_toml` rule files.
+
+### Fixed
+
+- **Memory & safety**: detached stored vault and request-state secret strings via `strings.Clone` so entries no longer
+  pin multi-megabyte request bodies; cleared trailing bucket pointers on eviction; switched vault LRU tracking to a
+  monotonic counter with evict-before-insert; capped `stateRegistry` size with oldest-entry eviction; mapped non-panic
+  ABI errors on `request.intercept_before` and `spliceBody` failures to 403 `Terminate` (fail-closed); preserved
+  `shared.vault` mappings across `plugin.reconfigure` limit changes; synchronized reconfigure with shutdown; made
+  `placeholder.key` creation atomic.
+- **Reversible roundtrip & streaming**:
+  - Embedded JSON strings (`function.arguments`) are now parsed and rewritten per inner JSON value, eliminating
+    invalid-JSON quote injection inside strings and catching JSON-escaped secrets (multiline PEMs, quotes, backslashes)
+    on replay.
+  - `remainingStrings` now skips protocol/schema metadata (`model`, `role`, `type`, `tools`, `cache_control`, IDs) and
+    binary containers while continuing to protect tool payloads and unknown shapes.
+  - Gemini `thought: true` parts are left untouched on request replay so `thoughtSignature` stays valid.
+  - OpenAI `finish_reason: ""` and Gemini `finishReason: null`/`""`/`FINISH_REASON_UNSPECIFIED` no longer disable
+    cross-chunk placeholder buffering; OpenAI tool-call tail flushes now create valid arrays when `tool_calls` is absent
+    or `null` and on delta-less final chunks.
+  - Gemini `restoreJSONAfterDelta` no longer double-walks streamed `parts[].text`; Responses summary events no longer
+    inflate `restored`/`unknown` counters; stray blank chunks no longer split withheld Responses `event:` lines;
+    `"arguments"` JSON-escape restoration is scoped to OpenAI/Responses tool calls.
+  - Blank entries in `skip_models`/`skip_formats` are ignored; `null` Claude `system` and Gemini `systemInstruction`
+    receive the notice; per-request cache hit/miss stats are tracked accurately under concurrency.
+- **Detection accuracy**: skipped `hashicorp-tf-password` (preventing quote-swallowing JSON corruption and FPs); fixed
+  `jwt-base64`/`microsoft-teams-webhook` sub-group narrowing; fixed inverted `narrowAssignment` length check; allowed
+  `$` inside password literals in `looksLikeCode`; bounded URI credential parsing to the authority segment (supporting
+  `@` and `#` inside passwords without swallowing host/query); filtered non-`sgp_` 40-hex git SHAs on
+  `sourcegraph-access-token`; tightened ISO 7812 card IIN/length checks, `*_version`/RFC 5737/multicast IPv4 checks,
+  `ssh://` email checks, and `enclosingLine` boundaries on escaped newlines.
+- **Deploy script (`ops/deploy`)**: atomic temp-file staging, out-of-directory backup and automatic rollback on failed
+  registration, and exact `InvocationID` + version field verification.
+
+### Performance
+
+- Reused parsed `gjson.Result` between `collectTexts` and `remainingStrings`, added marker-windowed placeholder scans,
+  switched `vault.literalMatches` to segment-based rolling 4-byte loads with an 18-bit bloom filter, and replaced
+  exclusive write locks on hot ABI/state lookups with `RLock()`.
+- Compressed Aho-Corasick DFA tables with byte equivalence classes, added `SkipMask` filtering, merged entropy context
+  scans, switched 0-subexp rules to `FindAllStringIndex`, and added keyword-windowed scanning for large fields
+  (`>= 64KB`).
+
 ## 0.5.0
 
 ### Added

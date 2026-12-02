@@ -12,8 +12,18 @@ type textRef struct {
 	raw   string
 	value string
 	// jsonText marks a string that itself holds JSON text (tool-call
-	// arguments). A bare number replaced there must stay valid JSON.
+	// arguments), parsed and rewritten per inner JSON value when valid.
 	jsonText bool
+}
+
+// innerJSONRef points at one string or numeric primitive inside a decoded
+// jsonText payload.
+type innerJSONRef struct {
+	index    int
+	raw      string
+	value    string
+	key      string
+	isNumber bool
 }
 
 // walkOptions tunes which fields are collected.
@@ -44,12 +54,19 @@ type collector struct {
 // Responses and Gemini generateContent; unknown shapes contribute nothing and
 // the body is passed through untouched.
 func collectTexts(body []byte, opts walkOptions) []textRef {
+	refs, _ := collectTextsWithRoot(body, opts)
+	return refs
+}
+
+// collectTextsWithRoot gathers model-visible text fields and returns the parsed
+// JSON root so callers can reuse it without re-validating or re-parsing body.
+func collectTextsWithRoot(body []byte, opts walkOptions) ([]textRef, gjson.Result) {
 	if !gjson.ValidBytes(body) {
-		return nil
+		return nil, gjson.Result{}
 	}
 	root := gjson.ParseBytes(body)
 	if !root.IsObject() {
-		return nil
+		return nil, gjson.Result{}
 	}
 	c := &collector{opts: opts, seen: make(map[int]struct{}, 64)}
 
@@ -93,7 +110,7 @@ func collectTexts(body []byte, opts walkOptions) []textRef {
 		c.add(prompt)
 	}
 
-	return c.refs
+	return c.refs, root
 }
 
 func (c *collector) message(message gjson.Result) {
@@ -201,10 +218,17 @@ func (c *collector) geminiContent(content gjson.Result) {
 	parts := content.Get("parts")
 	if !parts.IsArray() {
 		// systemInstruction may be given as {"text": "..."}.
-		c.add(content.Get("text"))
+		if !content.Get("thought").Bool() {
+			c.add(content.Get("text"))
+		}
 		return
 	}
 	parts.ForEach(func(_, part gjson.Result) bool {
+		// Signed Gemini thinking parts must be replayed verbatim so
+		// thoughtSignature remains valid.
+		if part.Get("thought").Bool() {
+			return true
+		}
 		c.add(part.Get("text"))
 		if c.opts.ScanToolInput {
 			c.free(part.Get("functionCall.args"), 0)
@@ -249,16 +273,54 @@ func isBinaryKey(key string) bool {
 	return false
 }
 
-// remainingStrings returns every other string literal in the body that a
-// restored value could have been written into: fields outside the collector's
-// shapes, keys the collector skips, tool arguments when scan_tool_input is off.
-// They get no detection, only the known-value pass, so a value restored into a
-// response never goes back upstream in clear text. Signed thinking and
-// reasoning content is skipped for the same reason the restore side skips it.
-func remainingStrings(body []byte, seen map[int]struct{}, minBytes int) []textRef {
+// Protocol and schema keys skipped by remainingStrings so known vault values
+// never rewrite structural fields (model, role, type, tool definitions, IDs).
+var (
+	remainingSkipTopKeys = map[string]bool{
+		"model": true, "tools": true, "tool_choice": true, "metadata": true,
+		"stop_sequences": true, "stop": true, "service_tier": true, "user": true,
+		"response_format": true, "safetySettings": true, "safety_settings": true,
+		"generationConfig": true, "generation_config": true, "cachedContent": true,
+		"cached_content": true, "thinking": true, "reasoning": true,
+	}
+	remainingKnownTopKeys = map[string]bool{
+		"system": true, "instructions": true, "messages": true, "input": true,
+		"contents": true, "systemInstruction": true, "system_instruction": true,
+		"prompt": true,
+	}
+	remainingSkipProtocolKeys = map[string]bool{
+		"role": true, "type": true, "id": true, "tool_use_id": true,
+		"call_id": true, "media_type": true, "mime_type": true, "mimeType": true,
+		"cache_control": true, "finish_reason": true, "finishReason": true,
+		"status": true, "object": true, "encoding": true, "format": true,
+	}
+	remainingSkipBinaryTypes = map[string]bool{
+		"image": true, "input_image": true, "document": true,
+		"input_audio": true, "input_file": true, "base64": true,
+	}
+	remainingBinaryContainers = map[string]bool{
+		"source": true, "inlineData": true, "inline_data": true,
+		"fileData": true, "file_data": true, "image_url": true,
+	}
+	remainingFreePayloadKeys = map[string]bool{
+		"input": true, "args": true, "action": true, "response": true, "output": true,
+	}
+)
+
+// remainingStrings returns every other non-structural string literal in root
+// that a restored value could have been written into: fields outside the
+// collector's shapes, tool arguments when scan_tool_input is off, and unknown
+// payload shapes. They get no detection, only the known-value pass, so a value
+// restored into a response never goes back upstream in clear text. Protocol
+// metadata, tool schemas, binary containers, and signed thinking/reasoning
+// blocks are skipped.
+func remainingStrings(root gjson.Result, seen map[int]struct{}, minBytes int) []textRef {
+	if !root.IsObject() {
+		return nil
+	}
 	var out []textRef
-	var walk func(v gjson.Result, depth int)
-	walk = func(v gjson.Result, depth int) {
+	var walk func(v gjson.Result, key string, depth int, inFree, inBinary bool)
+	walk = func(v gjson.Result, key string, depth int, inFree, inBinary bool) {
 		if depth > 64 {
 			return
 		}
@@ -272,28 +334,100 @@ func remainingStrings(body []byte, seen map[int]struct{}, minBytes int) []textRe
 			}
 			text := v.String()
 			if len(text) >= minBytes && !looksBinary(text) {
-				out = append(out, textRef{index: v.Index, raw: v.Raw, value: text})
+				out = append(out, textRef{
+					index:    v.Index,
+					raw:      v.Raw,
+					value:    text,
+					jsonText: !inFree && key == "arguments",
+				})
 			}
 		case v.IsObject():
-			if restoreSkipTypes[v.Get("type").String()] {
+			typ := v.Get("type").String()
+			if restoreSkipTypes[typ] || v.Get("thought").Bool() {
+				return
+			}
+			if !inFree && remainingSkipBinaryTypes[typ] {
 				return
 			}
 			v.ForEach(func(k, item gjson.Result) bool {
-				if !restoreSkipKeys[k.String()] {
-					walk(item, depth+1)
+				name := k.String()
+				if restoreSkipKeys[name] {
+					return true
 				}
+				if depth == 0 && remainingSkipTopKeys[name] {
+					return true
+				}
+				if !inFree && (remainingSkipProtocolKeys[name] || name == "name") {
+					return true
+				}
+				childBinary := inBinary || remainingBinaryContainers[name]
+				if childBinary && isBinaryKey(name) {
+					return true
+				}
+				childFree := inFree || (depth > 0 && remainingFreePayloadKeys[name]) || (depth == 0 && !remainingKnownTopKeys[name])
+				walk(item, name, depth+1, childFree, childBinary)
 				return true
 			})
 		case v.IsArray():
 			v.ForEach(func(_, item gjson.Result) bool {
-				walk(item, depth+1)
+				walk(item, key, depth+1, inFree, inBinary)
 				return true
 			})
 		}
 	}
-	if gjson.ValidBytes(body) {
-		walk(gjson.ParseBytes(body), 0)
+	walk(root, "", 0, false, false)
+	return out
+}
+
+// collectInnerJSON walks a valid JSON document embedded inside a string field
+// (such as OpenAI function.arguments) and returns every string literal and
+// multi-digit numeric primitive with its byte offset in text.
+func collectInnerJSON(text string) []innerJSONRef {
+	root := gjson.Parse(text)
+	var out []innerJSONRef
+	var walk func(v gjson.Result, propKey string, depth int)
+	walk = func(v gjson.Result, propKey string, depth int) {
+		if depth > 64 {
+			return
+		}
+		switch {
+		case v.Type == gjson.String:
+			if v.Index < 0 || len(v.Raw) < 2 {
+				return
+			}
+			s := v.String()
+			if s != "" && !looksBinary(s) {
+				out = append(out, innerJSONRef{
+					index: v.Index,
+					raw:   v.Raw,
+					value: s,
+					key:   propKey,
+				})
+			}
+		case v.Type == gjson.Number:
+			if v.Index < 0 || len(v.Raw) < 4 {
+				return
+			}
+			out = append(out, innerJSONRef{
+				index:    v.Index,
+				raw:      v.Raw,
+				value:    v.Raw,
+				key:      propKey,
+				isNumber: true,
+			})
+		case v.IsObject():
+			v.ForEach(func(k, item gjson.Result) bool {
+				walk(item, k.String(), depth+1)
+				return true
+			})
+		case v.IsArray():
+			v.ForEach(func(_, item gjson.Result) bool {
+				walk(item, "", depth+1)
+				return true
+			})
+		}
 	}
+	walk(root, "", 0)
 	return out
 }
 
@@ -339,15 +473,15 @@ func looksBinary(s string) bool {
 	return true
 }
 
-// edit replaces the raw JSON string literal at index with replacement.
+// edit replaces the raw JSON literal at index with replacement.
 type edit struct {
 	index       int
 	rawLen      int
 	replacement []byte
 }
 
-// spliceBody rewrites only the string literals that changed and copies every
-// other byte verbatim, so field order, whitespace and the original escaping of
+// spliceBody rewrites only the literals that changed and copies every other
+// byte verbatim, so field order, whitespace and the original escaping of
 // untouched fields survive intact.
 func spliceBody(body []byte, edits []edit) []byte {
 	if len(edits) == 0 {

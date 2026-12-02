@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 	"github.com/tidwall/gjson"
 )
@@ -877,4 +883,217 @@ func TestBareNumberInToolArgumentsStaysValidJSON(t *testing.T) {
 	if strings.Contains(rewritten, phone) {
 		t.Fatalf("phone survived: %s", rewritten)
 	}
+}
+
+func TestVaultEvictionMonotonicReconfigureAndAtomicKey(t *testing.T) {
+	format, err := newPlaceholderFormat("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := newVault(format, []byte("0123456789abcdef0123456789abcdef"), 1, 6)
+	ph1 := v.put("secret-one-1111", typeKey)
+	if got, ok := v.lookup(ph1); !ok || got != "secret-one-1111" {
+		t.Fatalf("entry 1 missing immediately after put: %q %v", got, ok)
+	}
+	ph2 := v.put("secret-two-2222", typeKey)
+	if got, ok := v.lookup(ph2); !ok || got != "secret-two-2222" {
+		t.Fatalf("just-inserted entry was evicted with maxEntries=1: %q %v", got, ok)
+	}
+	if v.size() != 1 {
+		t.Fatalf("vault size = %d, want 1", v.size())
+	}
+
+	// Reconfiguring vault limits in place must keep existing mappings.
+	v.reconfigure(100, 8)
+	if got, ok := v.lookup(ph2); !ok || got != "secret-two-2222" {
+		t.Fatalf("reconfigure dropped existing entry: %q %v", got, ok)
+	}
+	v.put("secret-three-3333", typeKey)
+	if v.size() != 2 {
+		t.Fatalf("vault size after grow = %d, want 2", v.size())
+	}
+
+	// Concurrent loadOrCreateKey must atomically create one valid 0600 key.
+	dir := t.TempDir()
+	var wg sync.WaitGroup
+	keys := make([][]byte, 8)
+	errs := make([]error, 8)
+	for i := range keys {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			keys[idx], errs[idx] = loadOrCreateKey(dir)
+		}(i)
+	}
+	wg.Wait()
+	for i := range keys {
+		if errs[i] != nil || len(keys[i]) != 32 {
+			t.Fatalf("worker %d failed: len=%d err=%v", i, len(keys[i]), errs[i])
+		}
+		if string(keys[i]) != string(keys[0]) {
+			t.Fatalf("concurrent loaders produced diverging keys")
+		}
+	}
+	info, err := os.Stat(filepath.Join(dir, "placeholder.key"))
+	if err != nil || info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("key permissions = %v, err = %v", info, err)
+	}
+}
+
+func TestABIFailClosedOnNonPanicErrorsAndShutdownReconfigure(t *testing.T) {
+	p := newTestPlugin(t)
+	privacyFilterABIState.Lock()
+	privacyFilterABIState.plugin = p
+	privacyFilterABIState.shuttingDown = false
+	privacyFilterABIState.Unlock()
+
+	// Malformed request envelope on request.intercept_before must fail closed (403).
+	badJSON := callPrivacyFilterABISafe(pluginabi.MethodRequestInterceptBefore, []byte(`{not valid json`))
+	var env struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Terminate  bool `json:"Terminate"`
+			StatusCode int  `json:"StatusCode"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(badJSON, &env); err != nil {
+		t.Fatalf("envelope decode: %v (%s)", err, string(badJSON))
+	}
+	if !env.OK || !env.Result.Terminate || env.Result.StatusCode != 403 {
+		t.Fatalf("malformed request.intercept_before must fail closed: %s", string(badJSON))
+	}
+
+	// Shutting down: request.intercept_before fails closed, reconfigure rejected.
+	privacyFilterABIState.Lock()
+	privacyFilterABIState.shuttingDown = true
+	privacyFilterABIState.Unlock()
+	t.Cleanup(func() {
+		privacyFilterABIState.Lock()
+		privacyFilterABIState.shuttingDown = false
+		privacyFilterABIState.Unlock()
+	})
+
+	shutResp := callPrivacyFilterABISafe(pluginabi.MethodRequestInterceptBefore, []byte(`{"RequestID":"x"}`))
+	if err := json.Unmarshal(shutResp, &env); err != nil || !env.OK || !env.Result.Terminate || env.Result.StatusCode != 403 {
+		t.Fatalf("shutting-down request.intercept_before must fail closed: %s", string(shutResp))
+	}
+	reconfResp := callPrivacyFilterABISafe(pluginabi.MethodPluginReconfigure, []byte(`{"config_yaml":""}`))
+	if !strings.Contains(string(reconfResp), `"ok":false`) {
+		t.Fatalf("reconfigure during shutdown must return error: %s", string(reconfResp))
+	}
+	privacyFilterABIState.RLock()
+	stillShuttingDown := privacyFilterABIState.shuttingDown
+	privacyFilterABIState.RUnlock()
+	if !stillShuttingDown {
+		t.Fatal("reconfigure during shutdown cleared shuttingDown flag")
+	}
+
+	// Terminated requests must not pollute stateRegistry.
+	withPanicStage(t, stageScanField)
+	resp, err := p.InterceptRequestBeforeAuth(context.Background(), pluginapi.RequestInterceptRequest{
+		RequestID: "term-1", Model: "m", Body: []byte(`{"messages":[{"role":"user","content":"mail `+sampleEmail+`"}]}`),
+	})
+	if err != nil || !resp.Terminate {
+		t.Fatalf("expected termination, got %+v %v", resp, err)
+	}
+	if p.states.get("term-1") != nil {
+		t.Fatal("terminated request must not register state")
+	}
+}
+
+func TestConfigBlankSkipAndNoticeNullSystem(t *testing.T) {
+	cfg := privacyFilterConfig{
+		SkipModels:  []string{"", "  "},
+		SkipFormats: []string{"", "\t"},
+	}
+	if cfg.shouldSkip("claude-sonnet-5", "", "") {
+		t.Fatal("blank skip_models/skip_formats entries must not skip requests")
+	}
+
+	format, _ := newPlaceholderFormat("", "")
+	notice := noticeText(format)
+	claudeNull := injectNotice([]byte(`{"system":null,"messages":[]}`), formatClaude, notice)
+	if claudeNull == nil || !strings.Contains(gjson.GetBytes(claudeNull, "system.0.text").String(), noticeMarker) {
+		t.Fatalf("Claude null system did not receive notice: %s", string(claudeNull))
+	}
+	geminiNull := injectNotice([]byte(`{"systemInstruction":null,"contents":[]}`), formatGemini, notice)
+	if geminiNull == nil || !strings.Contains(gjson.GetBytes(geminiNull, "systemInstruction.parts.0.text").String(), noticeMarker) {
+		t.Fatalf("Gemini null systemInstruction did not receive notice: %s", string(geminiNull))
+	}
+}
+
+func TestStateRegistryCapAndConcurrentPipelineRace(t *testing.T) {
+	reg := newStateRegistry()
+	reg.maxEntries = 10
+	for i := 0; i < 25; i++ {
+		reg.put(fmt.Sprintf("req-%d", i), &requestState{})
+	}
+	if reg.len() > 10 {
+		t.Fatalf("stateRegistry exceeded maxEntries: %d", reg.len())
+	}
+
+	dataDir := t.TempDir()
+	initCfg := []byte("data_dir: " + dataDir + "\nvault_max_entries: 100\n")
+	if _, err := handlePrivacyFilterRegister(mustJSON(t, abiLifecycleRequest{ConfigYAML: initCfg, PluginDir: "."}), false); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < 6; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for iter := 0; iter < 8; iter++ {
+				id := fmt.Sprintf("conc-%d-%d", worker, iter)
+				tok := fmt.Sprintf("ghp_016C7869C1AE4A4EBFDEE0A1CBF9C8%02d%04d", worker, iter)
+				body := []byte(`{"messages":[{"role":"user","content":"TOKEN=` + tok + `"}]}`)
+				reqRaw := mustJSON(t, abiRequestInterceptRequest{
+					RequestInterceptRequest: pluginapi.RequestInterceptRequest{
+						RequestID: id, SourceFormat: formatClaude, Model: "m", Body: body,
+					},
+				})
+				_ = callPrivacyFilterABISafe(pluginabi.MethodRequestInterceptBefore, reqRaw)
+
+				initChunk := mustJSON(t, abiStreamChunkInterceptRequest{
+					StreamChunkInterceptRequest: pluginapi.StreamChunkInterceptRequest{
+						RequestID: id, SourceFormat: formatClaude, ChunkIndex: pluginapi.StreamChunkHeaderInitIndex,
+					},
+				})
+				_ = callPrivacyFilterABISafe(pluginabi.MethodResponseInterceptStreamChunk, initChunk)
+
+				chunk := mustJSON(t, abiStreamChunkInterceptRequest{
+					StreamChunkInterceptRequest: pluginapi.StreamChunkInterceptRequest{
+						RequestID: id, SourceFormat: formatClaude, ChunkIndex: 0,
+						Body: []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"),
+					},
+				})
+				_ = callPrivacyFilterABISafe(pluginabi.MethodResponseInterceptStreamChunk, chunk)
+
+				doneRaw := mustJSON(t, abiRequestCompletion{
+					RequestCompletion: pluginapi.RequestCompletion{
+						RequestID: id, Model: "m", Outcome: pluginapi.RequestCompletionSucceeded, StatusCode: 200,
+					},
+				})
+				_ = callPrivacyFilterABISafe(pluginabi.MethodRequestComplete, doneRaw)
+			}
+		}(w)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 3; i++ {
+			cfg := []byte(fmt.Sprintf("data_dir: %s\nvault_max_entries: %d\nliteral_min_bytes: %d\n", dataDir, 100+i*10, 6+i))
+			_, _ = handlePrivacyFilterRegister(mustJSON(t, abiLifecycleRequest{ConfigYAML: cfg, PluginDir: "."}), true)
+		}
+	}()
+	wg.Wait()
+}
+
+func mustJSON(t testing.TB, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }

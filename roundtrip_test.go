@@ -716,3 +716,248 @@ func TestStreamEdgeCases(t *testing.T) {
 		t.Fatalf("gemini text %q args %q", text.String(), args)
 	}
 }
+
+func TestJSONTextInnerParsingAndPEMReplay(t *testing.T) {
+	p := newTestPlugin(t)
+	p.notice = ""
+	phone := "138" + "0013" + "8000"
+
+	// A digit run inside a JSON string in function.arguments must not receive
+	// extra quotes, while a true bare JSON number must be quote-wrapped.
+	argsObj := `{"msg":"tel: ` + phone + ` ok","phone":` + phone + `,"password":"MySecret99!"}`
+	body := `{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"call","arguments":` + jsonString(argsObj) + `}}]}]}`
+	redacted, values := redactFor(t, p, "jt1", formatOpenAI, body)
+	rewritten := gjson.Get(redacted, "messages.0.tool_calls.0.function.arguments").String()
+	if !gjson.Valid(rewritten) {
+		t.Fatalf("rewritten arguments are not valid JSON: %s", rewritten)
+	}
+	phonePH := placeholderFor(t, values, phone)
+	passPH := placeholderFor(t, values, "MySecret99!")
+	if got := gjson.Get(rewritten, "msg").String(); got != "tel: "+phonePH+" ok" {
+		t.Fatalf("string field mangled: %q", got)
+	}
+	if got := gjson.Get(rewritten, "phone").String(); got != phonePH {
+		t.Fatalf("bare number field not replaced cleanly: %q", got)
+	}
+	if got := gjson.Get(rewritten, "password").String(); got != passPH {
+		t.Fatalf("key-context secret not detected: %q", got)
+	}
+
+	// Multiline PEM keys and secrets with quotes/backslashes restored into
+	// function.arguments must be caught by the literal pass on replay.
+	pem := "-----BEGIN " + "RSA PRIVATE KEY-----\n" +
+		strings.Repeat("MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bN0x9\n", 3) +
+		"-----END " + "RSA PRIVATE KEY-----"
+	quotedPass := `Ab9"cd\ef!2026`
+	pemPH := p.vault.put(pem, typeKey)
+	qPassPH := p.vault.put(quotedPass, typeKey)
+	replayArgs := `{"pem":` + jsonString(pem) + `,"secret":` + jsonString(quotedPass) + `}`
+	replayBody := `{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c2","type":"function","function":{"name":"write","arguments":` + jsonString(replayArgs) + `}}]}]}`
+	replayOut, replayVals := redactFor(t, p, "jt2", formatOpenAI, replayBody)
+	if strings.Contains(replayOut, "MIIEpA") || strings.Contains(replayOut, "Ab9") {
+		t.Fatalf("JSON-escaped secret leaked on replay: %s", replayOut)
+	}
+	replayInner := gjson.Get(replayOut, "messages.0.tool_calls.0.function.arguments").String()
+	if !gjson.Valid(replayInner) {
+		t.Fatalf("replayed arguments are not valid JSON: %s", replayInner)
+	}
+	if gjson.Get(replayInner, "pem").String() != pemPH || gjson.Get(replayInner, "secret").String() != qPassPH {
+		t.Fatalf("unexpected placeholders in replayed arguments: %s", replayInner)
+	}
+	if replayVals[pemPH] != pem || replayVals[qPassPH] != quotedPass {
+		t.Fatalf("restore map missing replayed secrets: %v", replayVals)
+	}
+
+	// Non-secret tool argument keys must not trigger a second synthetic probe.
+	cleanArgs := `{"file_path":"/srv/app/main.go","query":"select 1"}`
+	cleanBody := `{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c3","type":"function","function":{"name":"read","arguments":` + jsonString(cleanArgs) + `}}]}]}`
+	_, stats, _ := p.redactRequestBody([]byte(cleanBody))
+	if stats.cacheMisses != 2 || stats.cacheHits != 0 {
+		t.Fatalf("expected exactly 2 cache misses for 2 non-secret args, got hits=%d misses=%d", stats.cacheHits, stats.cacheMisses)
+	}
+}
+
+func TestGeminiThoughtReplayAndStreamDedup(t *testing.T) {
+	p := newTestPlugin(t)
+	p.notice = ""
+	// Prime vault with a known value so remainingStrings is active.
+	_, values := redactFor(t, p, "gt0", formatGemini, `{"contents":[{"role":"user","parts":[{"text":"key `+sampleToken+`"}]}]}`)
+	token := placeholderFor(t, values, sampleToken)
+
+	// Replayed signed thinking part must remain byte-identical.
+	thoughtBody := `{"contents":[{"role":"model","parts":[{"text":"thinking about ` + sampleToken + `","thought":true,"thoughtSignature":"sig123"}]}]}`
+	if out, _, _ := p.redactRequestBody([]byte(thoughtBody)); out != nil {
+		t.Fatalf("Gemini thought part was modified: %s", string(out))
+	}
+
+	// Intermediate null/empty/FINISH_REASON_UNSPECIFIED values must not disable
+	// cross-chunk buffering, and parts[].text must not double-count unknown.
+	fakeUnknown := "pf-key-" + "000000000000"
+	p.states.put("gt1", &requestState{r: newRestorer(p.format, values)})
+	half := len(token) / 2
+	chunks := []string{
+		`{"candidates":[{"content":{"parts":[{"text":"a ` + token[:half] + `"}]},"finishReason":null}]}`,
+		`{"candidates":[{"content":{"parts":[{"text":"` + token[half:] + `"}]},"finishReason":""}]}`,
+		`{"candidates":[{"content":{"parts":[{"text":" ` + fakeUnknown + `"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}`,
+		`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fn","args":{"parts":[{"text":"` + token + `"}]}}}]},"finishReason":"STOP"}]}`,
+	}
+	var gotText strings.Builder
+	var fcText string
+	for _, ev := range sseData(stream(t, p, "gt1", formatGemini, chunks)) {
+		ev.Get("candidates.0.content.parts").ForEach(func(_, part gjson.Result) bool {
+			gotText.WriteString(part.Get("text").String())
+			if v := part.Get("functionCall.args.parts.0.text"); v.Exists() {
+				fcText = v.String()
+			}
+			return true
+		})
+	}
+	if want := "a " + sampleToken + " " + fakeUnknown; gotText.String() != want {
+		t.Fatalf("gemini text = %q, want %q", gotText.String(), want)
+	}
+	if fcText != sampleToken {
+		t.Fatalf("nested functionCall.args.parts.text = %q, want %q", fcText, sampleToken)
+	}
+	if st := p.states.get("gt1"); st == nil || st.r.unknown != 1 {
+		t.Fatalf("expected unknown=1 (no double walk), got %+v", st.r)
+	}
+}
+
+func TestOpenAIStreamFlushAbsentNullAndEmptyFinishReason(t *testing.T) {
+	p := newTestPlugin(t)
+	_, values := redactFor(t, p, "oa0", formatOpenAI, `{"messages":[{"role":"user","content":"key `+sampleToken+`"}]}`)
+	token := placeholderFor(t, values, sampleToken)
+	half := len(token) / 2
+
+	finalChunks := []struct {
+		name  string
+		final string
+	}{
+		{"absent tool_calls", `{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`},
+		{"null tool_calls", `{"id":"c","choices":[{"index":0,"delta":{"content":null,"tool_calls":null},"finish_reason":"tool_calls"}]}`},
+		{"delta-less final", `{"id":"c","choices":[{"index":0,"finish_reason":"tool_calls"}]}`},
+	}
+	for _, tc := range finalChunks {
+		id := "oa-" + tc.name
+		p.states.put(id, &requestState{r: newRestorer(p.format, values)})
+		chunks := []string{
+			`{"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"k\":\"` + token[:half] + `"}}]},"finish_reason":""}]}`,
+			`{"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"` + token[half:] + `\"}p"}}]},"finish_reason":""}]}`,
+			tc.final,
+		}
+		var args strings.Builder
+		for _, ev := range sseData(stream(t, p, id, formatOpenAI, chunks)) {
+			tcField := ev.Get("choices.0.delta.tool_calls")
+			if tcField.Exists() && tcField.Type != gjson.Null && !tcField.IsArray() {
+				t.Fatalf("%s: tool_calls corrupted to non-array: %s", tc.name, ev.Raw)
+			}
+			tcField.ForEach(func(_, call gjson.Result) bool {
+				args.WriteString(call.Get("function.arguments").String())
+				return true
+			})
+		}
+		want := `{"k":"` + sampleToken + `"}p`
+		if args.String() != want {
+			t.Fatalf("%s: args = %q, want %q", tc.name, args.String(), want)
+		}
+	}
+}
+
+func TestResponsesStreamBlankLineMCPAndSummaryCounts(t *testing.T) {
+	p := newTestPlugin(t)
+	_, values := redactFor(t, p, "rx1", formatResponses, `{"input":"key `+sampleToken+`"}`)
+	token := placeholderFor(t, values, sampleToken)
+	fakeUnknown := "pf-key-" + "000000000000"
+	half := len(token) / 2
+
+	full := token + " " + fakeUnknown
+	chunks := []string{
+		"event: response.output_text.delta",
+		"\n", // stray blank line between event: and data: must not split the event
+		`data: {"type":"response.output_text.delta","item_id":"m1","content_index":0,"delta":` + jsonString(token[:half]) + "}\n",
+		"event: response.output_text.delta",
+		`data: {"type":"response.output_text.delta","item_id":"m1","content_index":0,"delta":` + jsonString(token[half:]+" "+fakeUnknown) + "}\n",
+		"event: response.output_text.done",
+		`data: {"type":"response.output_text.done","item_id":"m1","content_index":0,"text":` + jsonString(full) + "}\n",
+		"event: response.mcp_call_arguments.delta",
+		`data: {"type":"response.mcp_call_arguments.delta","item_id":"mcp1","delta":` + jsonString(`{"t":"`+token[:half]) + "}\n",
+		"event: response.mcp_call_arguments.delta",
+		`data: {"type":"response.mcp_call_arguments.delta","item_id":"mcp1","delta":` + jsonString(token[half:]+`"}`) + "}\n",
+		"event: response.completed",
+		`data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":` + jsonString(full) + `}]}]}}` + "\n",
+	}
+	transcript := stream(t, p, "rx1", formatResponses, chunks)
+	lines := strings.Split(transcript, "\n")
+	for i, line := range lines {
+		if payload, ok := strings.CutPrefix(line, "data: "); ok {
+			if i == 0 || lines[i-1] != "event: "+gjson.Get(payload, "type").String() {
+				t.Fatalf("event/data pairing broken at line %d:\n%s", i, transcript)
+			}
+		}
+	}
+	var mcpArgs strings.Builder
+	var completed string
+	for _, ev := range sseData(transcript) {
+		switch ev.Get("type").String() {
+		case "response.mcp_call_arguments.delta":
+			mcpArgs.WriteString(ev.Get("delta").String())
+		case "response.completed":
+			completed = ev.Get("response.output.0.content.0.text").String()
+		}
+	}
+	if gjson.Get(mcpArgs.String(), "t").String() != sampleToken {
+		t.Fatalf("mcp_call_arguments not restored: %q", mcpArgs.String())
+	}
+	if completed != sampleToken+" "+fakeUnknown {
+		t.Fatalf("response.completed text = %q", completed)
+	}
+	st := p.states.get("rx1")
+	if st == nil || st.restored != 2 || st.r.unknown != 1 {
+		t.Fatalf("expected restored=2 unknown=1 (summary events quiet), got restored=%d unknown=%d", st.restored, st.r.unknown)
+	}
+}
+
+func TestRestoreArgumentsScoping(t *testing.T) {
+	p := newTestPlugin(t)
+	secret := `a"b\c-secret-99`
+	ph := p.vault.put(secret, typeKey)
+	p.states.put("sc1", &requestState{r: newRestorer(p.format, map[string]string{ph: secret})})
+
+	// Claude tool_use.input.arguments is plain text, not JSON-encoded text.
+	claudeResp := `{"content":[{"type":"tool_use","id":"t1","name":"exec","input":{"arguments":"-p ` + ph + `"}}]}`
+	resp, err := p.InterceptResponse(nil, pluginapi.ResponseInterceptRequest{
+		RequestID: "sc1", SourceFormat: formatClaude, Body: []byte(claudeResp),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gjson.GetBytes(resp.Body, "content.0.input.arguments").String(); got != "-p "+secret {
+		t.Fatalf("Claude input.arguments double-escaped: got %q, want %q", got, "-p "+secret)
+	}
+}
+
+func TestRemainingStringsProtectsProtocolKeys(t *testing.T) {
+	p := newTestPlugin(t)
+	p.notice = ""
+	// Register values matching protocol tokens in the shared vault.
+	p.vault.put("assistant", typeKey)
+	p.vault.put("ephemeral", typeKey)
+	p.vault.put("tool_result", typeKey)
+	p.vault.put("claude-opus-4", typeKey)
+	tokenPH := p.vault.put(sampleToken, typeKey)
+
+	body := `{"model":"claude-opus-4","tools":[{"name":"Bash","input_schema":{"type":"object"}}],` +
+		`"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Upload","input":{"data":"` + sampleToken + `"}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","cache_control":{"type":"ephemeral"},"content":"ok"}]}]}`
+	redacted, _ := redactFor(t, p, "proto1", formatClaude, body)
+	parsed := gjson.Parse(redacted)
+	if parsed.Get("model").String() != "claude-opus-4" ||
+		parsed.Get("messages.0.role").String() != "assistant" ||
+		parsed.Get("messages.1.content.0.type").String() != "tool_result" ||
+		parsed.Get("messages.1.content.0.cache_control.type").String() != "ephemeral" {
+		t.Fatalf("protocol keys were corrupted: %s", redacted)
+	}
+	if parsed.Get("messages.0.content.0.input.data").String() != tokenPH {
+		t.Fatalf("tool_use.input.data must still be redacted: %s", redacted)
+	}
+}

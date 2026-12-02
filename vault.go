@@ -2,16 +2,15 @@ package main
 
 import (
 	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 // vault maps sensitive values to placeholders and back. It lives in process
@@ -20,12 +19,14 @@ import (
 // same placeholder across requests and restarts, which keeps provider prompt
 // caches warm.
 type vault struct {
-	format     *placeholderFormat
-	key        []byte
-	maxEntries int
-	minLiteral int
+	format *placeholderFormat
+	key    []byte
+
+	clock atomic.Int64
 
 	mu            sync.RWMutex
+	maxEntries    int
+	minLiteral    int
 	byValue       map[string]*vaultEntry
 	byPlaceholder map[string]*vaultEntry
 
@@ -43,7 +44,7 @@ type vaultEntry struct {
 	lastSeen    atomic.Int64
 }
 
-const vaultBitsLog2 = 16
+const vaultBitsLog2 = 18
 
 func newVault(format *placeholderFormat, key []byte, maxEntries, minLiteral int) *vault {
 	if minLiteral < 4 {
@@ -61,9 +62,52 @@ func newVault(format *placeholderFormat, key []byte, maxEntries, minLiteral int)
 	}
 }
 
-// loadOrCreateKey reads the HMAC key from dir, creating it on first use. The
-// key only makes placeholders stable; losing it costs one prompt-cache miss
-// per conversation, never a secret.
+func (v *vault) minLiteralBytes() int {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.minLiteral
+}
+
+// reconfigure updates capacity and literal-index thresholds in place so
+// existing placeholder mappings survive hot-reloads.
+func (v *vault) reconfigure(maxEntries, minLiteral int) {
+	if minLiteral < 4 {
+		minLiteral = 4
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.maxEntries = maxEntries
+	if v.minLiteral != minLiteral {
+		v.minLiteral = minLiteral
+		v.rebuildIndexLocked()
+	}
+	if v.maxEntries > 0 && len(v.byValue) > v.maxEntries {
+		v.evictLocked(0)
+	}
+}
+
+func (v *vault) rebuildIndexLocked() {
+	clear(v.buckets)
+	clear(v.bits)
+	v.indexed = 0
+	for _, e := range v.byValue {
+		if len(e.value) >= v.minLiteral {
+			k := loadUint32LE(e.value)
+			v.buckets[k] = append(v.buckets[k], e)
+			h := bitHash(k)
+			v.bits[h>>6] |= 1 << (h & 63)
+			v.indexed++
+		}
+	}
+}
+
+func loadUint32LE(s string) uint32 {
+	return uint32(s[0]) | uint32(s[1])<<8 | uint32(s[2])<<16 | uint32(s[3])<<24
+}
+
+// loadOrCreateKey reads the HMAC key from dir, creating it atomically on first
+// use. The key only makes placeholders stable; losing it costs one prompt-cache
+// miss per conversation, never a secret.
 func loadOrCreateKey(dir string) ([]byte, error) {
 	path := filepath.Join(dir, "placeholder.key")
 	if raw, err := os.ReadFile(path); err == nil {
@@ -81,18 +125,44 @@ func loadOrCreateKey(dir string) ([]byte, error) {
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if errors.Is(err, fs.ErrExist) {
-		return loadOrCreateKey(dir) // lost a race with another loader
-	}
+	tmp, err := os.CreateTemp(dir, ".placeholder.key.*")
 	if err != nil {
 		return nil, err
 	}
-	if _, err := file.Write(key); err != nil {
-		file.Close()
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
 		return nil, err
 	}
-	return key, file.Close()
+	if _, err := tmp.Write(key); err != nil {
+		tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Link(tmpPath, path); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			raw, errRead := os.ReadFile(path)
+			if errRead != nil {
+				return nil, errRead
+			}
+			if len(raw) < 32 {
+				return nil, fmt.Errorf("placeholder key %s is truncated", path)
+			}
+			return raw[:32], nil
+		}
+		// Fallback for filesystems that do not support hard links.
+		if errRename := os.Rename(tmpPath, path); errRename != nil {
+			return nil, errRename
+		}
+	}
+	return key, nil
 }
 
 func ephemeralKey() []byte {
@@ -103,43 +173,51 @@ func ephemeralKey() []byte {
 
 // put returns the placeholder for value, registering it on first sight.
 func (v *vault) put(value, typ string) string {
-	now := time.Now().Unix()
+	ph, _ := v.putEntry(value, typ)
+	return ph
+}
+
+// putEntry returns the placeholder and detached stored value, cloning value on
+// insert so vault entries never pin backing buffers of large request bodies.
+func (v *vault) putEntry(value, typ string) (placeholder, stored string) {
+	tick := v.clock.Add(1)
 	v.mu.RLock()
 	if e := v.byValue[value]; e != nil {
-		e.lastSeen.Store(now)
+		e.lastSeen.Store(tick)
+		placeholder, stored = e.placeholder, e.value
 		v.mu.RUnlock()
-		return e.placeholder
+		return placeholder, stored
 	}
 	v.mu.RUnlock()
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if e := v.byValue[value]; e != nil {
-		e.lastSeen.Store(now)
-		return e.placeholder
+		e.lastSeen.Store(tick)
+		return e.placeholder, e.value
 	}
-	var placeholder string
+	if v.maxEntries > 0 && len(v.byValue) >= v.maxEntries {
+		v.evictLocked(1)
+	}
+	stored = strings.Clone(value)
 	for salt := 0; ; salt++ {
-		placeholder = v.format.render(v.key, value, typ, salt)
+		placeholder = v.format.render(v.key, stored, typ, salt)
 		if v.byPlaceholder[placeholder] == nil {
 			break
 		}
 	}
-	e := &vaultEntry{value: value, placeholder: placeholder, typ: typ}
-	e.lastSeen.Store(now)
-	v.byValue[value] = e
+	e := &vaultEntry{value: stored, placeholder: placeholder, typ: typ}
+	e.lastSeen.Store(tick)
+	v.byValue[stored] = e
 	v.byPlaceholder[placeholder] = e
-	if len(value) >= v.minLiteral {
-		k := binary.LittleEndian.Uint32([]byte(value[:4]))
+	if len(stored) >= v.minLiteral {
+		k := loadUint32LE(stored)
 		v.buckets[k] = append(v.buckets[k], e)
 		h := bitHash(k)
 		v.bits[h>>6] |= 1 << (h & 63)
 		v.indexed++
 	}
-	if v.maxEntries > 0 && len(v.byValue) > v.maxEntries {
-		v.evictLocked()
-	}
-	return placeholder
+	return placeholder, stored
 }
 
 // lookup resolves a placeholder to its value.
@@ -147,7 +225,7 @@ func (v *vault) lookup(placeholder string) (string, bool) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	if e := v.byPlaceholder[placeholder]; e != nil {
-		e.lastSeen.Store(time.Now().Unix())
+		e.lastSeen.Store(v.clock.Add(1))
 		return e.value, true
 	}
 	return "", false
@@ -159,23 +237,34 @@ func (v *vault) size() int {
 	return len(v.byValue)
 }
 
-// evictLocked drops the least recently seen tenth of the entries.
-func (v *vault) evictLocked() {
+// evictLocked drops the least recently seen entries to keep size within
+// maxEntries minus reserve, plus a 10% headroom batch.
+func (v *vault) evictLocked(reserve int) {
 	entries := make([]*vaultEntry, 0, len(v.byValue))
 	for _, e := range v.byValue {
 		entries = append(entries, e)
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].lastSeen.Load() < entries[j].lastSeen.Load() })
-	drop := len(entries) - v.maxEntries + v.maxEntries/10
+	target := v.maxEntries - reserve - v.maxEntries/10
+	if target < 0 {
+		target = 0
+	}
+	drop := len(entries) - target
+	if drop <= 0 {
+		return
+	}
 	for _, e := range entries[:min(drop, len(entries))] {
 		delete(v.byValue, e.value)
 		delete(v.byPlaceholder, e.placeholder)
 		if len(e.value) >= v.minLiteral {
-			k := binary.LittleEndian.Uint32([]byte(e.value[:4]))
+			k := loadUint32LE(e.value)
 			bucket := v.buckets[k]
 			for i := range bucket {
 				if bucket[i] == e {
-					bucket = append(bucket[:i], bucket[i+1:]...)
+					last := len(bucket) - 1
+					copy(bucket[i:], bucket[i+1:])
+					bucket[last] = nil
+					bucket = bucket[:last]
 					break
 				}
 			}
@@ -206,6 +295,7 @@ func isWordByte(c byte) bool {
 type literalMatch struct {
 	start, end  int
 	placeholder string
+	value       string
 }
 
 // hasLiterals reports whether any value is long enough for the literal pass.
@@ -231,51 +321,83 @@ func (v *vault) literalMatches(text string, skip []interval, dst []literalMatch,
 	}
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	if v.indexed == 0 {
+	if v.indexed == 0 || len(text) < v.minLiteral {
 		return dst
 	}
-	now := time.Now().Unix()
-	next := 0 // index into skip
-	for i := 0; i+4 <= len(text); i++ {
-		for next < len(skip) && skip[next].end <= i {
-			next++
+	minLit := v.minLiteral
+	bits := v.bits
+	buckets := v.buckets
+	var tick int64
+
+	scanSegment := func(segStart, segEnd int) {
+		if segEnd-segStart < minLit {
+			return
 		}
-		if next < len(skip) && skip[next].start <= i {
-			i = skip[next].end - 1
-			continue
+		limit := segEnd - minLit
+		i := segStart
+		w := loadUint32LE(text[i : i+4])
+		for {
+			h := bitHash(w)
+			if bits[h>>6]&(1<<(h&63)) != 0 {
+				if bucket := buckets[w]; len(bucket) > 0 {
+					midWord := i > 0 && isWordByte(text[i-1]) && isWordByte(text[i])
+					var best *vaultEntry
+					for _, e := range bucket {
+						n := len(e.value)
+						if n > segEnd-i || text[i:i+n] != e.value {
+							continue
+						}
+						if keep != nil && !keep(e.value, e.typ) {
+							continue
+						}
+						end := i + n
+						strict := e.typ != typeKey || n < literalBoundaryMin
+						if strict && (midWord || end < len(text) && isWordByte(text[end]) && isWordByte(text[end-1])) {
+							continue
+						}
+						if best == nil || n > len(best.value) {
+							best = e
+						}
+					}
+					if best != nil {
+						if tick == 0 {
+							tick = v.clock.Add(1)
+						}
+						best.lastSeen.Store(tick)
+						dst = append(dst, literalMatch{
+							start:       i,
+							end:         i + len(best.value),
+							placeholder: best.placeholder,
+							value:       best.value,
+						})
+						i += len(best.value)
+						if i > limit {
+							return
+						}
+						w = loadUint32LE(text[i : i+4])
+						continue
+					}
+				}
+			}
+			i++
+			if i > limit {
+				return
+			}
+			w = (w >> 8) | uint32(text[i+3])<<24
 		}
-		midWord := i > 0 && isWordByte(text[i-1]) && isWordByte(text[i])
-		k := binary.LittleEndian.Uint32([]byte(text[i : i+4]))
-		h := bitHash(k)
-		if v.bits[h>>6]&(1<<(h&63)) == 0 {
-			continue
+	}
+
+	pos := 0
+	for _, iv := range skip {
+		if iv.start > pos {
+			scanSegment(pos, min(iv.start, len(text)))
 		}
-		var best *vaultEntry
-		for _, e := range v.buckets[k] {
-			n := len(e.value)
-			if n > len(text)-i || text[i:i+n] != e.value {
-				continue
-			}
-			if keep != nil && !keep(e.value, e.typ) {
-				continue
-			}
-			end := i + n
-			strict := e.typ != typeKey || n < literalBoundaryMin
-			if strict && (midWord || end < len(text) && isWordByte(text[end]) && isWordByte(text[end-1])) {
-				continue
-			}
-			if next < len(skip) && skip[next].start < end {
-				continue
-			}
-			if best == nil || n > len(best.value) {
-				best = e
-			}
+		if iv.end > pos {
+			pos = iv.end
 		}
-		if best != nil {
-			best.lastSeen.Store(now)
-			dst = append(dst, literalMatch{start: i, end: i + len(best.value), placeholder: best.placeholder})
-			i += len(best.value) - 1
-		}
+	}
+	if pos < len(text) {
+		scanSegment(pos, len(text))
 	}
 	return dst
 }

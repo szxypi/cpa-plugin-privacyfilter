@@ -56,6 +56,10 @@ func (r *restorer) ensurePrefixes() {
 
 // replace restores every known placeholder in s.
 func (r *restorer) replace(s string, mode escMode) (string, int) {
+	return r.replaceWithStats(s, mode, true)
+}
+
+func (r *restorer) replaceWithStats(s string, mode escMode, countUnknown bool) (string, int) {
 	locs := r.format.find(s)
 	if len(locs) == 0 {
 		return s, 0
@@ -65,7 +69,9 @@ func (r *restorer) replace(s string, mode escMode) (string, int) {
 	for _, loc := range locs {
 		value, ok := r.values[canonicalPlaceholder(s[loc[0]:loc[1]])]
 		if !ok {
-			r.unknown++
+			if countUnknown {
+				r.unknown++
+			}
 			continue
 		}
 		if count == 0 {
@@ -140,27 +146,55 @@ var (
 		"thinking": true, "redacted_thinking": true, "reasoning": true,
 		"reasoning_text": true, "summary_text": true,
 	}
-	jsonTextKeys = map[string]bool{"arguments": true, "partial_json": true}
 )
+
+// isJSONTextField reports whether a response string field carries JSON-encoded
+// text (OpenAI/Responses tool-call arguments or Claude partial_json) rather
+// than a plain string parameter.
+func isJSONTextField(key, parentKey, parentType string) bool {
+	if key == "partial_json" {
+		return true
+	}
+	if key != "arguments" {
+		return false
+	}
+	if parentKey == "function" || parentKey == "function_call" {
+		return true
+	}
+	switch parentType {
+	case "function_call", "mcp_call",
+		"response.function_call_arguments.done",
+		"response.mcp_call_arguments.done":
+		return true
+	}
+	return false
+}
 
 // restoreJSON restores placeholders in every model-output string of a JSON
 // document and returns the rewritten document, or nil when nothing changed.
 func (r *restorer) restoreJSON(body []byte) ([]byte, int) {
-	return r.restoreJSONWithOpts(body, false)
+	return r.restoreJSONWithOpts(body, false, true)
+}
+
+// restoreJSONQuiet restores placeholders without incrementing unknown counters,
+// used for Responses summary events that repeat already-streamed delta text.
+func (r *restorer) restoreJSONQuiet(body []byte) []byte {
+	out, _ := r.restoreJSONWithOpts(body, false, false)
+	return out
 }
 
 // restoreJSONAfterDelta restores non-delta fields of an OpenAI or Gemini stream
 // chunk after applyDelta has already processed the primary streamed fields.
 func (r *restorer) restoreJSONAfterDelta(body []byte) ([]byte, int) {
-	return r.restoreJSONWithOpts(body, true)
+	return r.restoreJSONWithOpts(body, true, true)
 }
 
-func (r *restorer) restoreJSONWithOpts(body []byte, skipStreamDeltas bool) ([]byte, int) {
+func (r *restorer) restoreJSONWithOpts(body []byte, skipStreamDeltas, countUnknown bool) ([]byte, int) {
 	if r == nil || !r.format.mayContainBytes(body) || !gjson.ValidBytes(body) {
 		return nil, 0
 	}
-	w := restoreWalker{r: r}
-	w.walk(gjson.ParseBytes(body), "", "", 0, skipStreamDeltas)
+	w := restoreWalker{r: r, countUnknown: countUnknown}
+	w.walk(gjson.ParseBytes(body), "", "", "", 0, skipStreamDeltas)
 	if len(w.edits) == 0 {
 		return nil, 0
 	}
@@ -168,9 +202,10 @@ func (r *restorer) restoreJSONWithOpts(body []byte, skipStreamDeltas bool) ([]by
 }
 
 type restoreWalker struct {
-	r     *restorer
-	edits []edit
-	count int
+	r            *restorer
+	countUnknown bool
+	edits        []edit
+	count        int
 }
 
 func isStreamEnvelopeContainer(key string) bool {
@@ -181,7 +216,7 @@ func isStreamEnvelopeContainer(key string) bool {
 	return false
 }
 
-func (w *restoreWalker) walk(v gjson.Result, key, parentKey string, depth int, inEnvelope bool) {
+func (w *restoreWalker) walk(v gjson.Result, key, parentKey, parentType string, depth int, inEnvelope bool) {
 	if depth > 64 {
 		return
 	}
@@ -190,14 +225,11 @@ func (w *restoreWalker) walk(v gjson.Result, key, parentKey string, depth int, i
 		if v.Index <= 0 || !w.r.format.mayContain(v.Raw) {
 			return
 		}
-		if inEnvelope && ((parentKey == "delta" && key == "content") || (parentKey == "parts" && key == "text")) {
-			return
-		}
 		mode := modeRaw
-		if jsonTextKeys[key] {
+		if isJSONTextField(key, parentKey, parentType) {
 			mode = modeJSON
 		}
-		restored, n := w.r.replace(v.String(), mode)
+		restored, n := w.r.replaceWithStats(v.String(), mode, w.countUnknown)
 		if n == 0 {
 			return
 		}
@@ -211,16 +243,22 @@ func (w *restoreWalker) walk(v gjson.Result, key, parentKey string, depth int, i
 		if !w.r.format.mayContain(v.Raw) {
 			return
 		}
-		if restoreSkipTypes[v.Get("type").String()] || v.Get("thought").Bool() {
+		objType := v.Get("type").String()
+		if restoreSkipTypes[objType] || v.Get("thought").Bool() {
 			return
 		}
 		v.ForEach(func(k, item gjson.Result) bool {
 			name := k.String()
-			if inEnvelope && key == "delta" && name == "tool_calls" {
-				return true
+			if inEnvelope {
+				if key == "delta" && (name == "tool_calls" || (name == "content" && item.Type == gjson.String)) {
+					return true
+				}
+				if key == "parts" && name == "text" && item.Type == gjson.String {
+					return true
+				}
 			}
 			if !restoreSkipKeys[name] {
-				w.walk(item, name, key, depth+1, inEnvelope && isStreamEnvelopeContainer(name))
+				w.walk(item, name, key, objType, depth+1, inEnvelope && isStreamEnvelopeContainer(name))
 			}
 			return true
 		})
@@ -229,7 +267,7 @@ func (w *restoreWalker) walk(v gjson.Result, key, parentKey string, depth int, i
 			return
 		}
 		v.ForEach(func(_, item gjson.Result) bool {
-			w.walk(item, key, parentKey, depth+1, inEnvelope)
+			w.walk(item, key, parentKey, parentType, depth+1, inEnvelope)
 			return true
 		})
 	}

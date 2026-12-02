@@ -8,13 +8,17 @@ import (
 )
 
 var (
-	reDottedIdent   = regexp.MustCompile(`^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$`)
-	reScreamingEnum = regexp.MustCompile(`^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$`)
-	rePureIdent     = regexp.MustCompile(`^[A-Za-z_.-]+$`)
-	reFilePath      = regexp.MustCompile(`^(?:/|\.{1,2}/)[A-Za-z0-9_./-]+$`)
-	reVersionLabel  = regexp.MustCompile(`(?i)\b(?:version|ver|semver|release|(?:api|client|server|sdk)[_\s.-]*(?:version|ver)|kernel)\s*[:=v"'\s]{1,6}$`)
-	reURISchemeTail = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]{1,31}$`)
-	reScopedPkgTail = regexp.MustCompile(`(?:^|[\s'"(/])@[A-Za-z0-9._-]+/$`)
+	reDottedIdent      = regexp.MustCompile(`^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$`)
+	reScreamingEnum    = regexp.MustCompile(`^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$`)
+	rePureIdent        = regexp.MustCompile(`^[A-Za-z_.-]+$`)
+	reFilePath         = regexp.MustCompile(`^(?:/|\.{1,2}/)[A-Za-z0-9_./-]+$`)
+	reRelativePath     = regexp.MustCompile(`^[a-z0-9_.-]+(?:/[a-z0-9_.-]+)+$`)
+	reFuncCall         = regexp.MustCompile(`^[A-Za-z_$][\w.$]*\(`)
+	reIndexExpr        = regexp.MustCompile(`^[A-Za-z_$][\w.$]*\[`)
+	reVersionLabel     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9]|[_.-])(?:version|ver|semver|release|kernel)\s*[:=v"'\s]{1,6}$`)
+	reURISchemeTail    = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]{1,31}$`)
+	reURISchemeSepTail = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]{1,31}://$`)
+	reScopedPkgTail    = regexp.MustCompile(`(?:^|[\s'"(/])@[A-Za-z0-9._-]+/$`)
 
 	codeKeywords = map[string]bool{
 		"null": true, "none": true, "nil": true, "true": true, "false": true,
@@ -69,9 +73,27 @@ func isHexByte(c byte) bool {
 }
 
 // looksLikeCode rejects values from context and generic rules that are source
-// code symbols, paths, CLI flags, placeholders, or keywords rather than secret literals.
+// code symbols, shell/template variables, paths, CLI flags, placeholders, or
+// keywords rather than secret literals.
 func looksLikeCode(value string) bool {
-	if strings.ContainsAny(value, "()[]{}<>$`\\") {
+	if len(value) == 0 {
+		return true
+	}
+	if strings.ContainsAny(value, "`\\") {
+		return true
+	}
+	if value[0] == '$' ||
+		strings.Contains(value, "${") || strings.Contains(value, "$(") ||
+		strings.Contains(value, "{{") || strings.Contains(value, "%{") ||
+		(value[0] == '<' && value[len(value)-1] == '>') ||
+		(value[0] == '{' && value[len(value)-1] == '}') ||
+		(value[0] == '%' && value[len(value)-1] == '%') {
+		return true
+	}
+	if open := strings.IndexByte(value, '{'); open >= 0 && strings.IndexByte(value[open+1:], '}') >= 0 {
+		return true
+	}
+	if strings.Contains(value, "()") || reFuncCall.MatchString(value) || reIndexExpr.MatchString(value) {
 		return true
 	}
 	if strings.HasPrefix(value, "--") || isPlaceholderWord(value) || isRepeatedChar(value) {
@@ -129,16 +151,26 @@ func looksLikeIdentifier(value string) bool {
 // looksLikeSnakeIdent matches lowercase snake_case identifiers such as
 // "fetch_api_key_v2" while keeping structured tokens like "sk_live_4eC39HqLyjWD".
 func looksLikeSnakeIdent(s string) bool {
-	if strings.IndexByte(s, '_') <= 0 {
+	return looksLikeDelimitedLowerIdent(s, '_', 3.7)
+}
+
+// looksLikeKebabIdent matches lowercase kebab-case identifiers such as
+// "see-1password-vault-prod" while keeping mixed-case or high-entropy tokens.
+func looksLikeKebabIdent(s string) bool {
+	return looksLikeDelimitedLowerIdent(s, '-', 4.0)
+}
+
+func looksLikeDelimitedLowerIdent(s string, sep byte, maxEntropy float64) bool {
+	if strings.IndexByte(s, sep) <= 0 {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'a' && c <= 'z') || isDigit(c) || c == '_') {
+		if !((c >= 'a' && c <= 'z') || isDigit(c) || c == sep) {
 			return false
 		}
 	}
-	parts := strings.Split(s, "_")
+	parts := strings.Split(s, string(sep))
 	if len(parts) < 2 {
 		return false
 	}
@@ -147,18 +179,31 @@ func looksLikeSnakeIdent(s string) bool {
 			return false
 		}
 	}
-	return scan.Entropy(s) < 3.7
+	return scan.Entropy(s) < maxEntropy
+}
+
+func looksLikeRelativePath(s string) bool {
+	if !reRelativePath.MatchString(s) {
+		return false
+	}
+	return scan.Entropy(s) < 3.8
 }
 
 // isBenignIP skips dotted quads that identify no host: loopback, unspecified,
-// subnet masks, cloud metadata link-local, octets with leading zeros, and
-// 4-part version strings.
+// subnet masks, cloud metadata link-local, RFC 5737 documentation ranges,
+// multicast 224.0.0.0/4, octets with leading zeros, and 4-part version strings.
 func isBenignIP(text string, start, end int) bool {
 	ip := text[start:end]
 	if strings.HasPrefix(ip, "127.") || strings.HasPrefix(ip, "0.") || strings.HasPrefix(ip, "255.") {
 		return true
 	}
-	if ip == "169.254.169.254" {
+	if ip == "169.254.169.254" ||
+		strings.HasPrefix(ip, "192.0.2.") ||
+		strings.HasPrefix(ip, "198.51.100.") ||
+		strings.HasPrefix(ip, "203.0.113.") {
+		return true
+	}
+	if first := firstIPv4Octet(ip); first >= 224 && first <= 239 {
 		return true
 	}
 	if hasLeadingZeroOctet(ip) {
@@ -177,8 +222,8 @@ func isBenignIP(text string, start, end int) bool {
 	if end+1 < len(text) && (text[end] == '-' || text[end] == '_' || text[end] == '+') && isASCIILetter(text[end+1]) {
 		return true
 	}
-	// Preceding version labels ("version": "1.2.3.4") mark a version unless
-	// followed by a port or CIDR prefix length.
+	// Preceding version labels ("version": "1.2.3.4", "node_version": "1.2.3.4")
+	// mark a version unless followed by a port or CIDR prefix length.
 	hasPortOrCIDR := end < len(text) && (text[end] == ':' || text[end] == '/')
 	if !hasPortOrCIDR {
 		lo := max(0, start-28)
@@ -187,6 +232,14 @@ func isBenignIP(text string, start, end int) bool {
 		}
 	}
 	return false
+}
+
+func firstIPv4Octet(ip string) int {
+	dot := strings.IndexByte(ip, '.')
+	if dot <= 0 {
+		return -1
+	}
+	return parseFixedDigits(ip[:dot])
 }
 
 func hasLeadingZeroOctet(ip string) bool {
@@ -202,22 +255,25 @@ func hasLeadingZeroOctet(ip string) bool {
 	return false
 }
 
-// isBenignEmail skips '@' tokens that are URI credentials, scoped package
-// identifiers, retina asset filenames, or systemd template unit names.
+// isBenignEmail skips '@' tokens that are URI credentials, URI username-only
+// hosts, scoped package identifiers, retina asset filenames, or systemd
+// template unit names.
 func isBenignEmail(text string, start, end int) bool {
-	// In "postgres://user:secret@host", text[start-1] is ':' inside URI userinfo.
-	// Skipping the email match lets the URI credential detector replace only
-	// "secret" and keep "@host" visible.
-	if start > 0 && text[start-1] == ':' {
-		atRel := strings.IndexByte(text[start:end], '@')
-		if atRel >= 3 && !rePortQuery.MatchString(text[start:end]) {
-			lo := max(0, start-96)
-			prefix := text[lo : start-1]
-			if idx := strings.LastIndex(prefix, "://"); idx >= 0 {
-				schemeHead := prefix[:idx]
-				userPart := prefix[idx+3:]
-				if reURISchemeTail.MatchString(schemeHead) &&
-					!strings.ContainsAny(userPart, " \t\r\n/?#:@'\",;=()[]<>") {
+	if start > 0 {
+		lo := max(0, start-96)
+		prefix := text[lo:start]
+		// URI userinfo: either "scheme://user:secret@host" (whole password or
+		// trailing fragment after special chars) or "scheme://user@host".
+		if idx := strings.LastIndex(prefix, "://"); idx >= 0 {
+			schemeHead := prefix[:idx]
+			rest := prefix[idx+3:]
+			if reURISchemeTail.MatchString(schemeHead) &&
+				!strings.ContainsAny(rest, " \t\r\n/?#'\",;()[]<>") {
+				if rest == "" {
+					// Username-only URI such as "ssh://git@github.com/org/repo".
+					return true
+				}
+				if strings.IndexByte(rest, ':') >= 0 && !rePortQuery.MatchString(text[start:end]) {
 					return true
 				}
 			}
@@ -228,7 +284,8 @@ func isBenignEmail(text string, start, end int) bool {
 	}
 	if start > 0 && text[start-1] == '/' {
 		lo := max(0, start-64)
-		if reScopedPkgTail.MatchString(text[lo:start]) {
+		prefix := text[lo:start]
+		if reScopedPkgTail.MatchString(prefix) || reURISchemeSepTail.MatchString(prefix) {
 			return true
 		}
 	}
@@ -357,22 +414,45 @@ func daysInMonth(year, month int) int {
 	return 0
 }
 
-// plausibleCard keeps a Luhn-valid digit run only when it could be a payment
-// card. Luhn alone passes about one random number in ten, so timestamps,
-// decimal fractions and hex identifiers all matched.
+// plausibleCard keeps a Luhn-valid digit run only when it matches an ISO 7812
+// payment-card IIN prefix and valid network length, avoiding false positives on
+// barcodes, timestamps, decimal fractions, and Snowflake/order IDs.
 func plausibleCard(text string, start, end int) bool {
 	digits := text[start:end]
+	n := len(digits)
+	if n < 13 || n > 19 {
+		return false
+	}
+	validNetwork := false
 	switch digits[0] {
-	case '3', '4', '5', '6':
+	case '4':
+		validNetwork = n == 13 || n == 16 || n == 19
+	case '5':
+		validNetwork = n == 16 && digits[1] >= '1' && digits[1] <= '5'
 	case '2':
-		if len(digits) < 4 || digits[:4] < "2221" || digits[:4] > "2720" {
-			return false
+		validNetwork = n == 16 && digits[:4] >= "2221" && digits[:4] <= "2720"
+	case '3':
+		switch digits[1] {
+		case '4', '7':
+			validNetwork = n == 15
+		case '5':
+			validNetwork = n >= 16 && digits[:4] >= "3528" && digits[:4] <= "3589"
+		case '0':
+			validNetwork = (n == 14 || n == 16) && digits[2] >= '0' && digits[2] <= '5'
+		case '6', '8', '9':
+			validNetwork = n == 14 || n == 16
+		}
+	case '6':
+		switch {
+		case digits[1] == '2':
+			validNetwork = n >= 16
+		case digits[:4] == "6011", digits[1] == '5', digits[:3] >= "644" && digits[:3] <= "649":
+			validNetwork = n >= 16
 		}
 	case '8':
-		if digits[1] != '1' {
-			return false
-		}
-	default:
+		validNetwork = digits[1] == '1' && n >= 16
+	}
+	if !validNetwork {
 		return false
 	}
 	return !hasDecimalOrIdentBoundary(text, start, end)
